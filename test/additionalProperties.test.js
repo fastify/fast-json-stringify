@@ -459,3 +459,15 @@ test('extra properties read each value once', (t) => {
     t.assert.equal(reads, 1)
   }
 })
+
+test('additionalProperties set to true writes null when toJSON returns undefined', (t) => {
+  t.plan(2)
+  const stringify = build({
+    type: 'object',
+    additionalProperties: true
+  })
+
+  const out = stringify({ x: { toJSON () { return undefined } }, y: 1 })
+  t.assert.equal(out, '{"x":null,"y":1}')
+  t.assert.deepStrictEqual(JSON.parse(out), { x: null, y: 1 })
+})

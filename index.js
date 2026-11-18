@@ -814,7 +814,7 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
           json += value ? ${JSON.stringify(colon + 'true')} : ${JSON.stringify(colon + 'false')}
         } else {
           json += ${JSON.stringify(colon)}
-          json += JSON.stringify(value)
+          json += JSON.stringify(value) ?? JSON_STR_NULL
         }
       `
     } else {
