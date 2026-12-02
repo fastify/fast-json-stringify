@@ -1418,6 +1418,9 @@ function buildArrayTypeCondition (type, accessor) {
 // buildValue() then serializes it as `null`.
 function buildTupleItemCondition (item, accessor) {
   const condition = buildArrayTypeCondition(item.type, accessor)
+  // Without a type there is nothing to check up front (anyOf, oneOf, const,
+  // enum, {} ...); buildValue() validates and serializes the item itself.
+  if (condition === undefined) return 'true'
   return item.nullable === true ? `${accessor} === null || ${condition}` : condition
 }
 
