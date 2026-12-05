@@ -778,7 +778,10 @@ annotations are fine). The same holds for a root schema that is itself a
 `$ref` with its `definitions` next to it.
 
 Any other schema silently uses the default mechanism, so the option is always
-safe to enable. Where the projection is used also depends on the runtime:
+safe to enable. The same holds when [`largeArrayMechanism`](#largearrays) is
+`'json-stringify'`: that mechanism hands the large arrays to `JSON.stringify`
+as they are, without applying the schema, so the projection is not used.
+Where the projection is used also depends on the runtime:
 
 - Node.js 25+ (V8 has the `JSON.stringify` fast path): every schema listed above;
 - Node.js 22 and 24: only the schemas where at least half of the values are

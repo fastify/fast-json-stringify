@@ -83,3 +83,23 @@ test('native mechanism: whatever the tier, the output is the one of the default 
     }
   }
 })
+
+test('native mechanism: with largeArrayMechanism json-stringify the output is the one of the default mechanism', t => {
+  const options = { largeArrayMechanism: 'json-stringify', largeArraySize: 2 }
+  const cases = [
+    [{ type: 'array', items: { type: 'string' } }, [1, 2, 3]],
+    [{ type: 'array', items: { type: 'object', properties: { a: { type: 'string' } } } }, [{ a: 1, extra: true }, { a: 'x' }, { a: 'y' }]],
+    [{ type: 'object', properties: { list: { type: 'array', items: { type: 'string' } }, name: { type: 'string' } } }, { list: [1, 2, 3], name: 'n', extra: true }],
+    [{ type: 'array', items: { type: 'string' } }, [1]]
+  ]
+  const tiers = [{}, { forceProjection: true }, { forceProjection: 'string-heavy' }]
+  t.plan(cases.length * tiers.length + 1)
+  for (const [schema, input] of cases) {
+    const expected = build(schema, options)(input)
+    for (const tier of tiers) {
+      t.assert.equal(build(schema, { ...options, objectMechanism: 'native', ...tier })(input), expected)
+    }
+  }
+  // large arrays are handed to JSON.stringify as they are
+  t.assert.equal(build(cases[0][0], { ...options, objectMechanism: 'native', forceProjection: true })([1, 2, 3]), '[1,2,3]')
+})

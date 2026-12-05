@@ -560,7 +560,11 @@ function build (schema, options) {
   // test suite to exercise each tier on every runtime: true is the tier of
   // Node 25+, 'string-heavy' the one of Node 22 and 24.
   const projectionTier = options.forceProjection === true ? 2 : options.forceProjection === 'string-heavy' ? 1 : PROJECTION_TIER
-  if (context.objectMechanism === 'native' && projectionTier !== 0) {
+  // largeArrayMechanism: 'json-stringify' hands the large arrays to JSON.stringify
+  // as they are, without stripping or coercing anything. The projection always
+  // applies the schema, so the two cannot give the same output: the schema is
+  // left to the string codegen below.
+  if (context.objectMechanism === 'native' && projectionTier !== 0 && context.largeArrayMechanism !== 'json-stringify') {
     projection = buildProjection(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
