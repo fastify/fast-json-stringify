@@ -8,7 +8,7 @@
 __fast-json-stringify__ serializes JSON payloads described by a JSON Schema: undeclared properties are stripped, types are coerced and formats applied, so the output is exactly what the schema declares. How fast it is relative to `JSON.stringify()` depends on the Node.js version:
 
 - On Node.js 24 and older, the generated code is faster than `JSON.stringify()` on short strings and dates and slower on objects: about 1.3x slower on a three-property object, 2-3x slower on realistic API responses.
-- On Node.js 25+, V8 ships a `JSON.stringify()` fast path that no JavaScript code can beat on plain data. With [`objectMechanism: 'native'`](#objectmechanism) fast-json-stringify delegates to that fast path while still applying the schema, serializing within 2-6% of a bare `JSON.stringify()` on plain objects, and faster than it when the input carries properties that the schema does not declare (the extra columns of an ORM entity, for instance): `JSON.stringify()` leaves its fast path and serializes them, the schema strips them. See [when to use it](#objectmechanism).
+- On Node.js 25+, V8 ships a `JSON.stringify()` fast path that no JavaScript code can beat on plain data. With [`objectMechanism: 'native'`](#objectmechanism) fast-json-stringify delegates to that fast path while still applying the schema, serializing within 2-16% of a bare `JSON.stringify()` on plain objects, and several times faster than it when the input carries `Date` values or properties that the schema does not declare (the extra columns of an ORM entity, for instance): `JSON.stringify()` leaves its fast path and serializes them, the schema strips them. See [when to use it](#objectmechanism).
 
 
 ### How it works
@@ -66,7 +66,7 @@ fast-json-stringify [native] paginated products response x 15,511 ops/sec ±0.06
 fast-json-stringify paginated products response x 10,584 ops/sec ±0.20% (10531 runs sampled)
 ```
 
-The benchmark above only uses plain objects. On an ORM-like payload (a seven-property object that also carries two properties and a `Date` that the schema does not declare, measured in [#906](https://github.com/fastify/fast-json-stringify/pull/906)) `objectMechanism: 'native'` runs at 4.28M ops/sec against 575k for `JSON.stringify`, about 7x faster, and `JSON.stringify` also emits the undeclared properties. That gain comes from what the schema strips: `Date` values that the schema declares have to be formatted, and behave differently (see [when to use it](#objectmechanism)).
+The benchmark above only uses plain objects. On an ORM-like payload (a seven-property object that also carries two properties and a `Date` that the schema does not declare, measured in [#906](https://github.com/fastify/fast-json-stringify/pull/906)) `objectMechanism: 'native'` runs at 4.28M ops/sec against 575k for `JSON.stringify`, about 7x faster, and `JSON.stringify` also emits the undeclared properties. Since v7.3.9 `Date` values that the schema declares as `format: date-time` are faster too (see [when to use it](#objectmechanism)).
 
 **Node.js 24** (`v24.22.0`, fast-json-stringify 7.3.5), same machine. Without the V8 fast path `objectMechanism: 'native'` is a no-op, so `[native]` matches the default:
 
@@ -197,7 +197,7 @@ are rejected before compilation.
 - `inlineValidators`: when using standalone mode, embed Ajv-generated validator functions in the output instead of compiling schemas at runtime. [More details](#standalone)
 - `largeArrayMechanism`: set the mechanism that should be used to handle large
 (by default `20000` or more items) arrays. [More details](#largearrays)
-- `objectMechanism`: set the mechanism used to serialize objects. `'native'` projects the input into schema-shaped scratch objects and delegates to the native `JSON.stringify`, which is much faster on Node.js 25+. [More details](#objectmechanism)
+- `objectMechanism`: set the mechanism used to serialize objects. `'native'` projects the input into new schema-shaped objects and delegates to the native `JSON.stringify`, which is much faster on Node.js 25+. [More details](#objectmechanism)
 - `compileValidators`: when `true`, the `ajv` validators used by `anyOf`, `oneOf` and `if/then/else` are compiled during `build()` instead of lazily, on the first serialization that reaches them. This makes `build()` slower but removes a potentially large one-off cost
 from the first `stringify()` call. Defaults to `false`.
 
@@ -224,11 +224,11 @@ And nested ones, too.
 <a name="specific"></a>
 #### Specific use cases
 
-| Instance | Serialized as                |
-| -------- | ---------------------------- |
-| `Date`   | `string` via `toISOString()` |
-| `RegExp` | `string`                     |
-| `BigInt` | `integer` via `toString`     |
+| Instance | Serialized as                                         |
+| -------- | ----------------------------------------------------- |
+| `Date`   | `string` in ISO 8601 format (same as `toISOString()`) |
+| `RegExp` | `string`                                              |
+| `BigInt` | `integer` via `toString`                              |
 
 [JSON Schema built-in formats](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-00#rfc.section.7.3.1) for dates are supported and will be serialized as:
 
@@ -666,6 +666,11 @@ Otherwise, instead of raising an error, null values will be coerced as follows:
 - `object` -> `{}`
 - `array` -> `[]`
 
+The same applies to `undefined` when it is an item of an array or the value
+passed to `stringify()`. A property of an object set to `undefined` is skipped
+instead, as described in <a href="#missingFields">Missing fields</a>, and a
+`required` one still throws.
+
 <a name="largearrays"></a>
 #### Large Arrays
 
@@ -744,10 +749,9 @@ building can match, but that fast path bails out as soon as the input carries a
 `Date`, a `toJSON`, a class prototype or any property that is not plain data.
 
 With `objectMechanism: 'native'`, `fast-json-stringify` instead *projects* the
-input into preallocated scratch objects whose keys are exactly the schema
-properties, in schema order, and hands the scratch to the native
-`JSON.stringify`. The scratch is plain by construction, so the fast path is
-always taken, whatever the input looks like, while the schema is still applied:
+input into new objects whose keys are exactly the schema properties, in schema
+order, and hands them to the native `JSON.stringify`. These objects are plain
+by construction, so the fast path is always taken, whatever the input looks like, while the schema is still applied:
 undeclared properties are dropped, `required` is enforced, `default` applied,
 types coerced and `format: date-time` / `date` / `time` rendered as before.
 The output is byte-identical to the default mechanism.
@@ -758,36 +762,57 @@ const stringify = fastJson(schema, { objectMechanism: 'native' })
 
 The projection covers schemas made only of:
 
-- `object` with `properties` (no `additionalProperties`, `patternProperties`,
-  `nullable`, `dependencies`, combinators or `$ref`), with at least one property;
-- `string` (optionally with `format: date-time`, `date` or `time`), `number`,
-  `integer`, `boolean`, without `nullable`, `const`, `enum`, combinators or `$ref`;
+- `object` with `properties` (no `patternProperties`, `dependencies` or
+  combinators; `additionalProperties` absent or `false`), with at least one
+  property and at most 127: with more, the `JSON.stringify` fast path of V8
+  is not available and the default mechanism is the faster one;
+- `string` (with any `format` except `unsafe`), `number`, `integer`, `boolean`,
+  without `const` or combinators;
 - the two-element forms `['string', 'null']`, `['number', 'null']` and
   `['boolean', 'null']` (in either order), with the same strict type dispatch
   as the default mechanism;
-- `array` whose `items` is one such schema (no tuples), nested to any depth;
-  every array element gets its own scratch objects.
+- `array` whose `items` is one such schema (no tuples), nested to any depth.
+
+Each of them can be `nullable: true` and can have an `enum`.
+
+Each of them can also be reached through a `$ref`, to a definition of the same
+schema or to an external schema. Two kinds of `$ref` keep the default
+mechanism: a recursive one, and one with other keywords next to it (a
+`nullable` or a `default`, for instance; `title`, `description` and the other
+annotations are fine). The same holds for a root schema that is itself a
+`$ref` with its `definitions` next to it.
 
 Any other schema silently uses the default mechanism, so the option is always
-safe to enable. The projection only pays off where V8 has the fast path, so on
-Node.js 24 and older the option is a no-op and the default mechanism is used.
-On Node.js 25+ the projection serializes plain objects within 3-15% of a bare
-`JSON.stringify` (2-6% on the fixtures in `benchmark/`; the default mechanism
-is 25-45% behind it there). On a list of 50 eight-column rows it is 1.6-1.9x
-faster than the default mechanism, whether the rows are plain objects, class
-instances or carry undeclared columns, and with undeclared columns it is also
-1.2x faster than `JSON.stringify` itself.
+safe to enable. The same holds when [`largeArrayMechanism`](#largearrays) is
+`'json-stringify'`: that mechanism hands the large arrays to `JSON.stringify`
+as they are, without applying the schema, so the projection is not used.
+Where the projection is used also depends on the runtime:
 
-The scratch objects are reused across calls; `JSON.stringify` is synchronous,
-so this is safe, and no reference to the last input is retained beyond the
-primitive values written into the scratch.
+- Node.js 25+ (V8 has the `JSON.stringify` fast path): every schema listed above;
+- Node.js 22 and 24: only the schemas where at least half of the values are
+  strings. Without the fast path the projection is still faster on strings,
+  which the native `JSON.stringify` escapes faster than the generated code, and
+  slower on numbers and booleans;
+- older runtimes: never, the option is a no-op.
+
+On Node.js 25+ the projection serializes plain objects within 5-16% of a bare
+`JSON.stringify` (2-6% on the fixtures in `benchmark/`; the default mechanism
+is 25-45% behind it there). On a list of 50 eight-property objects it is
+1.6-1.7x faster than the default mechanism, whether the objects are plain,
+class instances, described through a `$ref` or carry undeclared properties.
+When each object carries three undeclared properties (a string, a `Date` and
+an object) it is also about 4x faster than `JSON.stringify` itself.
+(Node.js v26.13.0, fast-json-stringify 7.3.10, Apple Silicon.)
+
+The projected objects are created by each call and dropped when it returns, so
+a serializer keeps no data of the last input in memory.
 
 **When to use it**
 
 Enable `objectMechanism: 'native'` when your application runs on Node.js 25+.
 Schemas the projection does not cover keep the default mechanism, the output
-is the same, and on older Node.js versions the option does nothing. It pays
-off most when:
+is the same, and on Node.js 22 and 24 only string-heavy schemas use the
+projection. It pays off most when:
 
 - the serialized objects are ORM entities or class instances, or carry columns
   that the schema does not declare (the usual case for a response schema).
@@ -795,15 +820,15 @@ off most when:
   undeclared columns; the projection stays on the fast path and strips them;
 - the response is a list of objects, or a large object: that is where the
   default mechanism is furthest behind `JSON.stringify` (1.4-1.7x on the
-  `benchmark/fixtures/api-responses` schemas on Node.js 25+).
+  `benchmark/fixtures/api-responses` schemas on Node.js 25+);
+- the objects have `Date` values in properties declared as
+  `format: date-time`. Since v7.3.9 the projection writes them 1.8-2.1x faster
+  than the default mechanism and 4-5x faster than `JSON.stringify`. Before
+  v7.3.9 the default mechanism was the faster one here.
 
-Keep the default mechanism when the objects have `Date` values in properties
-declared as `format: date-time`: formatting them outweighs the gain, and with
-one or two such properties per object the default mechanism is 1.2-1.7x
-faster than the projection (which is still faster than `JSON.stringify`).
-Keep it also when a benchmark on your own payloads shows no gain, or on
-Node.js 24 and older, where the option has no effect. The two
-mechanisms are interchangeable at any time, since they produce the same output.
+Keep the default mechanism when a benchmark on your own payloads shows no
+gain. The two mechanisms are interchangeable at any time, since they produce
+the same output.
 
 With Fastify, pass the option through `serializerOpts`:
 
@@ -918,6 +943,30 @@ generated module still requires `fast-json-stringify` for its serializer and
 may require Ajv runtime helpers used by the generated validation code. Custom
 Ajv formats used by these schemas must support Ajv's standalone code
 generation.
+
+By default the generated code uses CommonJS (`require`/`module.exports`). To emit ES modules
+(`import`/`export default`) instead, enable the Ajv `code.esm` option, mirroring
+[Ajv's standalone ESM output](https://ajv.js.org/standalone.html):
+
+```js
+const code = fastJson({
+  title: 'default string',
+  type: 'object',
+  properties: {
+    firstName: {
+      type: 'string'
+    }
+  }
+}, { mode: 'standalone', ajv: { code: { esm: true } } })
+
+fs.writeFileSync('stringify.mjs', code)
+const { default: stringify } = await import('./stringify.mjs')
+console.log(stringify({ firstName: 'Foo', surname: 'bar' })) // '{"firstName":"Foo"}'
+```
+
+With `inlineValidators: true`, Ajv may still emit `require()` for runtime helpers
+such as `maxLength`, `format`, and object `const`. Those calls are rewritten to
+top-level `import`s in the ESM output. The CommonJS output is left unchanged.
 
 The generated code also bakes in the length cutoffs used for
 [number and integer arrays](#largearrays). Those cutoffs are chosen for the
