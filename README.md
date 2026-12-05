@@ -949,6 +949,10 @@ const { default: stringify } = await import('./stringify.mjs')
 console.log(stringify({ firstName: 'Foo', surname: 'bar' })) // '{"firstName":"Foo"}'
 ```
 
+With `inlineValidators: true`, Ajv may still emit `require()` for runtime helpers
+such as `maxLength`, `format`, and object `const`. Those calls are rewritten to
+top-level `import`s in the ESM output. The CommonJS output is left unchanged.
+
 The generated code also bakes in the length cutoffs used for
 [number and integer arrays](#largearrays). Those cutoffs are chosen for the
 Node.js version that ran `build()`; a module built on Node.js 20 and run on
