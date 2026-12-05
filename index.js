@@ -43,8 +43,11 @@ const NAMED_FRAGMENT_REF = /^#[a-z_][-\w._]*$/i
 // TODO: drop the Node 20 tier (and this version check) once Node 20 is no
 // longer supported.
 const nodeMajor = Number.parseInt(process.versions.node, 10)
-// objectMechanism: 'native' relies on the V8 13.8 JSON.stringify fast path.
-const { HAS_FAST_JSON_STRINGIFY: PROJECTION_SUPPORTED } = require('./lib/v8')
+// objectMechanism: 'native' is used for every projectable schema where V8 has
+// the JSON.stringify fast path (V8 13.8+, Node 25+), only for the schemas made
+// mostly of strings on Node 22 and 24, and never on older runtimes.
+// 0: never, 1: schemas made mostly of strings, 2: always
+const PROJECTION_TIER = Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY) + Number(nodeMajor >= 22)
 const PRIMITIVE_FAST_PATH_MIN_LENGTH = [{ integer: 3e5, number: 3e5, string: 128 }, { integer: 512, number: 128, string: 8 }][+(nodeMajor >= 22)]
 const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
 const INTEGER_ARRAY_FAST_PATH = { condition: 'Number.isInteger(v)', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer }
@@ -546,19 +549,27 @@ function build (schema, options) {
   // objects and delegates to the native JSON.stringify. Only whole schemas
   // made of objects, arrays and primitives qualify; anything else falls back
   // to the string codegen below, so output never changes for unsupported shapes.
-  // The projection only pays off where V8 has the side-effect-free
-  // JSON.stringify fast path (V8 13.8+, Node 25+): on older runtimes the
-  // string codegen is up to 2x faster, so the option is a no-op there.
+  // Where V8 has the side-effect-free JSON.stringify fast path (V8 13.8+,
+  // Node 25+) the projection pays off on every projectable schema. Without it
+  // (Node 22 and 24) it pays off on strings, which the string codegen escapes
+  // one by one in JavaScript, and not on numbers and booleans, so it is used
+  // only for the schemas made mostly of strings.
   let code = null
   let projection = null
   // `forceProjection` is an internal, undocumented escape hatch used by the
-  // test suite to exercise the projection on runtimes where it is gated off.
-  if (context.objectMechanism === 'native' && (options.forceProjection === true || PROJECTION_SUPPORTED)) {
+  // test suite to exercise each tier on every runtime: true is the tier of
+  // Node 25+, 'string-heavy' the one of Node 22 and 24.
+  const projectionTier = options.forceProjection === true ? 2 : options.forceProjection === 'string-heavy' ? 1 : PROJECTION_TIER
+  // largeArrayMechanism: 'json-stringify' hands the large arrays to JSON.stringify
+  // as they are, without stripping or coercing anything. The projection always
+  // applies the schema, so the two cannot give the same output: the schema is
+  // left to the string codegen below.
+  if (context.objectMechanism === 'native' && projectionTier !== 0 && context.largeArrayMechanism !== 'json-stringify') {
     projection = buildProjection(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
       ignoredSiblings: IGNORED_REF_SIBLING_KEYWORDS
-    })
+    }, projectionTier === 1)
   }
   if (projection === null) {
     code = buildValue(context, location, 'input')
@@ -1018,7 +1029,7 @@ function buildObject (context, location, input) {
       // ${asComment(schemaRef)}
       function ${functionName} (input) {
         const obj = ${toJSON('input')}
-        if (obj === null) return ${nullable ? 'JSON_STR_NULL' : 'JSON_STR_EMPTY_OBJECT'}
+        if (obj == null) return ${nullable ? 'JSON_STR_NULL' : 'JSON_STR_EMPTY_OBJECT'}
         let json = ''
 
         ${buildInnerObject(context, location, 'obj', true)}
@@ -1033,7 +1044,7 @@ function buildObject (context, location, input) {
   const objVar = `obj_${context.uid++}`
   const code = `
     const ${objVar} = ${toJSON(input)}
-    if (${objVar} === null) {
+    if (${objVar} == null) {
       json += ${nullable ? 'JSON_STR_NULL' : 'JSON_STR_EMPTY_OBJECT'}
     } else {
       ${buildInnerObject(context, location, objVar)}
@@ -1149,7 +1160,7 @@ function buildArray (context, location, input) {
   `
 
     functionCode += `
-    if (obj === null) return ${nullable ? 'JSON_STR_NULL' : 'JSON_STR_EMPTY_ARRAY'}
+    if (obj == null) return ${nullable ? 'JSON_STR_NULL' : 'JSON_STR_EMPTY_ARRAY'}
     if (!Array.isArray(obj)) {
       throw new TypeError(${JSON.stringify(`The value of '${schemaRef}' does not match schema definition.`)})
     }
@@ -1274,7 +1285,7 @@ function buildArray (context, location, input) {
   const objVar = `obj_${context.uid++}`
   let inlinedCode = `
     const ${objVar} = ${input}
-    if (${objVar} === null) {
+    if (${objVar} == null) {
       json += ${nullable ? 'JSON_STR_NULL' : 'JSON_STR_EMPTY_ARRAY'}
     } else if (!Array.isArray(${objVar})) {
       throw new TypeError(${JSON.stringify(`The value of '${safeSchemaRef}' does not match schema definition.`)})
@@ -1368,11 +1379,11 @@ function buildArrayTypeCondition (type, accessor) {
   let condition
   switch (type) {
     case 'null':
-      condition = `${accessor} === null`
+      condition = `${accessor} == null`
       break
     case 'string':
       condition = `typeof ${accessor} === 'string' ||
-      ${accessor} === null ||
+      ${accessor} == null ||
       ${accessor} instanceof Date ||
       ${accessor} instanceof RegExp ||
       (
@@ -1435,7 +1446,7 @@ function buildMultiTypeSerializer (context, location, input) {
     switch (type) {
       case 'null':
         code += `
-          ${statement} (${input} === null) {
+          ${statement} (${input} == null) {
             ${nestedResult}
           }
           `
@@ -1444,7 +1455,7 @@ function buildMultiTypeSerializer (context, location, input) {
         code += `
           ${statement}(
             typeof ${input} === "string" ||
-            ${input} === null ||
+            ${input} == null ||
             ${input} instanceof Date ||
             ${input} instanceof RegExp ||
             (
@@ -1468,7 +1479,7 @@ function buildMultiTypeSerializer (context, location, input) {
       }
       case 'integer': {
         code += `
-          ${statement}(Number.isInteger(${input}) || ${input} === null) {
+          ${statement}(Number.isInteger(${input}) || ${input} == null) {
             ${nestedResult}
           }
         `
@@ -1479,7 +1490,7 @@ function buildMultiTypeSerializer (context, location, input) {
         // by this branch and serialized as an object (dropping its items). Exclude
         // arrays here so a sibling `array` type in the same `type` list can match.
         code += `
-          ${statement}((typeof ${input} === "object" && !Array.isArray(${input})) || ${input} === null) {
+          ${statement}((typeof ${input} === "object" && !Array.isArray(${input})) || ${input} == null) {
             ${nestedResult}
           }
         `
@@ -1487,7 +1498,7 @@ function buildMultiTypeSerializer (context, location, input) {
       }
       default: {
         code += `
-          ${statement}(typeof ${input} === "${type}" || ${input} === null) {
+          ${statement}(typeof ${input} === "${type}" || ${input} == null) {
             ${nestedResult}
           }
         `
@@ -1520,7 +1531,7 @@ function buildSingleTypeSerializer (context, location, input) {
       } else {
         return `
         if (typeof ${input} !== 'string') {
-          if (${input} === null) {
+          if (${input} == null) {
             json += JSON_STR_EMPTY_STRING
           } else if (${input} instanceof Date) {
             json += asDateTime(${input})
@@ -1655,7 +1666,7 @@ function buildConstSerializer (location, input) {
 
   if (hasNullType) {
     code += `
-      if (${input} === null) {
+      if (${input} == null) {
         json += JSON_STR_NULL
       } else {
     `
@@ -1908,7 +1919,7 @@ function buildValue (context, location, input) {
   const nullable = schema.nullable === true
   if (nullable) {
     code += `
-      if (${input} === null) {
+      if (${input} == null) {
         json += JSON_STR_NULL
       } else {
     `
