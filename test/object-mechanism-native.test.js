@@ -1030,3 +1030,66 @@ test('native mechanism: array index property names keep the order of the default
   // the order is the same: the schema is still projected
   t.assert.ok(build(schemas[2], { objectMechanism: 'native', mode: 'debug' }).code.includes('asStringValue'))
 })
+
+test('native mechanism: a toJSON added to Array.prototype or Object.prototype does not change the output', (t) => {
+  const schemas = [
+    [{ type: 'array', items: { type: 'number' } }, [1, 2.5, 3]],
+    [{ type: 'array', items: { type: 'string' } }, ['a', 'b']],
+    [
+      { type: 'object', properties: { id: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } }, nested: { type: 'object', properties: { name: { type: 'string' } } } } },
+      { id: 1, tags: ['x', 'y'], nested: { name: 'n' }, extra: true }
+    ],
+    [
+      { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' } } } },
+      [{ id: 1, name: 'a' }, { id: 2, name: 'b' }]
+    ]
+  ]
+  const hooks = [
+    [Array.prototype, function () { return 'hooked' }],
+    [Object.prototype, function () { return { hooked: true } }]
+  ]
+  const tiers = [true, 'string-heavy']
+
+  t.plan(schemas.length * hooks.length * tiers.length)
+  for (const [schema, input] of schemas) {
+    const byDefault = build(schema)
+    for (const forceProjection of tiers) {
+      const native = build(schema, { objectMechanism: 'native', forceProjection })
+      for (const [prototype, hook] of hooks) {
+        let expected, actual
+        Object.defineProperty(prototype, 'toJSON', { value: hook, configurable: true, writable: true })
+        try {
+          expected = byDefault(input)
+          actual = native(input)
+        } finally {
+          delete prototype.toJSON
+        }
+        t.assert.equal(actual, expected)
+      }
+    }
+  }
+})
+
+test('native mechanism: a toJSON added to Array.prototype is never called, at build time or at run time', (t) => {
+  t.plan(4)
+  const schema = {
+    type: 'object',
+    required: ['id'],
+    properties: { id: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } }, kind: { type: ['string', 'null'] } }
+  }
+  let called = 0
+  let stringify, output
+  // eslint-disable-next-line no-extend-native
+  Object.defineProperty(Array.prototype, 'toJSON', { value: function () { called++; return 'hooked' }, configurable: true, writable: true })
+  try {
+    stringify = build(schema, { objectMechanism: 'native', forceProjection: true })
+    output = stringify({ id: 1, tags: ['a', 'b'], kind: 'k' })
+  } finally {
+    delete Array.prototype.toJSON
+  }
+  t.assert.equal(output, '{"id":1,"tags":["a","b"],"kind":"k"}')
+  t.assert.equal(called, 0)
+  // the tables of the error messages were built while the hook was installed
+  t.assert.throws(() => stringify({ tags: [] }), /"id" is required!/)
+  t.assert.throws(() => stringify({ id: 1, kind: 5 }), /The value of '#\/properties\/kind' does not match schema definition\./)
+})
