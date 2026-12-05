@@ -404,6 +404,12 @@ function buildValidation (context, schemaRef, input) {
   return `(${name} || (${name} = validator.getSchemaValidator(${JSON.stringify(schemaRef)})))(${input})`
 }
 
+function buildBranchValidation (context, location, input) {
+  const schemaRef = getValidatorSchemaRef(context, location)
+  context.validatorSchemaRefs.add(schemaRef)
+  return buildValidation(context, schemaRef, input)
+}
+
 function resolveValidatorSchemaRef (context, location) {
   let schemaRef = location.getSchemaRef()
   const schema = location.schema
@@ -562,12 +568,18 @@ function build (schema, options) {
   const projectionTier = options.forceProjection === true ? 2 : options.forceProjection === 'string-heavy' ? 1 : PROJECTION_TIER
   // largeArrayMechanism: 'json-stringify' hands the large arrays to JSON.stringify
   // as they are, without stripping or coercing anything. The projection always
-  // applies the schema, so the two cannot give the same output: the schema is
-  // left to the string codegen below.
-  if (context.objectMechanism === 'native' && projectionTier !== 0 && context.largeArrayMechanism !== 'json-stringify') {
+  // applies the schema, so the two cannot give the same output: with that
+  // mechanism arrays are not projectable (projectArrays), and a schema that
+  // contains one is left to the string codegen below.
+  if (context.objectMechanism === 'native' && projectionTier !== 0) {
     projection = buildProjection(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
+      validate: (location, input) => {
+        context.validatorSchemasIds.add(location.schemaId)
+        return buildBranchValidation(context, location, input)
+      },
+      projectArrays: context.largeArrayMechanism !== 'json-stringify',
       ignoredSiblings: IGNORED_REF_SIBLING_KEYWORDS
     }, projectionTier === 1)
   }
@@ -1806,11 +1818,8 @@ function buildOneOf (context, location, input) {
       nestedResult = buildValue(context, mergedLocation, input)
     }
 
-    const schemaRef = getValidatorSchemaRef(context, optionLocation)
-    context.validatorSchemaRefs.add(schemaRef)
-
     code += `
-      ${index === 0 ? 'if' : 'else if'}(${buildValidation(context, schemaRef, input)}) {
+      ${index === 0 ? 'if' : 'else if'}(${buildBranchValidation(context, optionLocation, input)}) {
         ${nestedResult}
       }
     `

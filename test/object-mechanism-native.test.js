@@ -142,6 +142,153 @@ test('native mechanism: array root of primitives', t => {
   }
 })
 
+test('native mechanism projects nullable anyOf using the original branch validators', t => {
+  const schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['name'],
+    properties: {
+      name: { anyOf: [{ type: 'string', pattern: '^[A-Z]+$' }, { type: 'null' }] },
+      day: { anyOf: [{ type: 'null' }, { type: 'string', format: 'date' }] },
+      count: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
+      score: { anyOf: [{ type: 'number' }, { type: 'null' }], default: 0 },
+      flags: { type: 'array', items: { anyOf: [{ type: 'null' }, { type: 'boolean', enum: [true] }] } }
+    }
+  }
+  const snapshot = structuredClone(schema)
+  const def = build(schema)
+  const debug = build(schema, { objectMechanism: 'native', mode: 'debug', compileValidators: true })
+  const nat = fjs.restore(debug)
+  const inputs = [
+    { name: 'ABC', day: '2026-02-01', count: 2, flags: [true, null], extra: 'removed' },
+    { name: null, day: null, count: null, score: null },
+    { name: 'ABC', day: new Date(0), score: 2.5, flags: [] },
+    { name: new Date(0) },
+    { name: { toJSON: () => 'ignored', toString: () => 'serialized' } },
+    { name: 'a' },
+    { name: 3 },
+    { name: /ABC/ },
+    { name: 'ABC', day: '2026-02-31' },
+    { name: 'ABC', count: 1.2 },
+    { name: 'ABC', count: 0 },
+    { name: 'ABC', score: Infinity },
+    { name: 'ABC', flags: [false] },
+    { name: 'ABC', flags: [undefined] },
+    {}
+  ]
+  t.plan(inputs.length + 3)
+  t.assert.match(debug.code, /asStringValue/)
+  for (const input of inputs) {
+    t.assert.deepStrictEqual(run(nat, input), run(def, input))
+  }
+  t.assert.deepStrictEqual(schema, snapshot)
+  t.assert.throws(() => nat({ name: 'a' }), {
+    name: 'TypeError',
+    message: "The value of '#/properties/name' does not match schema definition."
+  })
+})
+
+test('native mechanism preserves nullable anyOf order with Ajv coercion', t => {
+  const scalar = { type: 'boolean' }
+  const nil = { type: 'null' }
+  const options = { ajv: { coerceTypes: true } }
+  const input = { value: false }
+  t.plan(6)
+  for (const [branches, expected] of [
+    [[scalar, nil], '{"value":false}'],
+    [[nil, scalar], '{"value":null}']
+  ]) {
+    const schema = { type: 'object', properties: { value: { anyOf: branches } } }
+    const debug = build(schema, { ...options, objectMechanism: 'native', mode: 'debug' })
+    t.assert.match(debug.code, /asStringValue/)
+    t.assert.equal(fjs.restore(debug)(input), expected)
+    t.assert.equal(fjs.restore(debug)(input), build(schema, options)(input))
+  }
+})
+
+test('native mechanism reads nullable anyOf array items only once', t => {
+  const schema = { type: 'array', items: { anyOf: [{ type: 'null' }, { type: 'string' }] } }
+  const native = build(schema, { objectMechanism: 'native' })
+  const input = []
+  let reads = 0
+  const get = () => (++reads === 1 ? 'value' : false)
+  Object.defineProperty(input, '0', { get })
+  t.plan(2)
+  t.assert.equal(native(input), '["value"]')
+  t.assert.equal(reads, 1)
+})
+
+test('native mechanism preserves string branch conversion on unusual toString results', t => {
+  const schema = {
+    type: 'object',
+    properties: { value: { anyOf: [{ type: 'string' }, { type: 'null' }] } }
+  }
+  const def = build(schema)
+  const nat = build(schema, { objectMechanism: 'native' })
+  const values = [null, undefined, [1], [], 123, { answer: 42 }]
+  t.plan(values.length)
+  for (const value of values) {
+    const input = { value: { toJSON: () => 'ignored', toString: () => value } }
+    t.assert.deepStrictEqual(run(nat, input), run(def, input))
+  }
+})
+
+test('native mechanism preserves conflicting anyOf default errors at build time', t => {
+  const schema = {
+    type: 'object',
+    properties: {
+      value: { anyOf: [{ type: 'integer', default: 2 }, { type: 'null' }], default: 1 }
+    }
+  }
+  t.plan(2)
+  const expected = run(() => build(schema))
+  t.assert.match(expected.err, /Failed to merge "default" keyword schemas/)
+  t.assert.deepStrictEqual(run(() => build(schema, { objectMechanism: 'native' })), expected)
+})
+
+test('native mechanism falls back when nullable anyOf cannot be projected faithfully', t => {
+  const nullable = { anyOf: [{ type: 'null' }, { type: 'string' }] }
+  const cases = [
+    [{ anyOf: [{ type: 'null' }, { type: 'string' }, { type: 'boolean' }] }, true],
+    [{ anyOf: [true, { type: 'null' }] }, true],
+    [{ anyOf: [{ type: 'number' }, { type: 'string' }] }, 4],
+    [{ anyOf: [{ type: 'null' }, { type: 'object', properties: { name: { type: 'string' } } }] }, { name: 'A' }],
+    [{ anyOf: [{ type: 'null' }, { type: 'string', const: 'A' }] }, 'A'],
+    [{ anyOf: [{ type: 'null' }, { type: 'string', format: 'unsafe' }] }, 'unsafe'],
+    [{ anyOf: [{ type: 'null' }, { type: 'string', anyOf: [{ type: 'string' }] }] }, 'A'],
+    [{ anyOf: [{ type: 'null' }, { $ref: '#/definitions/text' }] }, 'A'],
+    [{ ...nullable, title: 'Has siblings' }, 'A']
+  ]
+  t.plan(cases.length * 2 + 8)
+  for (const [valueSchema, value] of cases) {
+    const schema = {
+      type: 'object',
+      definitions: { text: { type: 'string' } },
+      properties: { value: valueSchema }
+    }
+    const debug = build(schema, { objectMechanism: 'native', mode: 'debug' })
+    t.assert.doesNotMatch(debug.code, /asStringValue/)
+    t.assert.deepStrictEqual(run(fjs.restore(debug), { value }), run(build(schema), { value }))
+  }
+
+  for (const value of [nullable, { type: 'string' }]) {
+    const array = { type: 'array', items: value }
+    const debugArray = build(array, {
+      objectMechanism: 'native',
+      mode: 'debug',
+      largeArrayMechanism: 'json-stringify',
+      largeArraySize: 1
+    })
+    t.assert.doesNotMatch(debugArray.code, /asStringValue/)
+    t.assert.equal(fjs.restore(debugArray)([true]), '[true]')
+
+    const indexed = { type: 'object', properties: { 0: { type: 'integer' }, value }, required: ['value'] }
+    const debugIndexed = build(indexed, { objectMechanism: 'native', mode: 'debug' })
+    t.assert.doesNotMatch(debugIndexed.code, /asStringValue/)
+    t.assert.equal(fjs.restore(debugIndexed)({ 0: 1, value: 'A' }), '{"value":"A","0":1}')
+  }
+})
+
 test('native mechanism: Date values match the default mechanism', t => {
   const schema = {
     type: 'object',
@@ -633,6 +780,29 @@ test('native mechanism works in standalone mode', t => {
   t.plan(2)
   t.assert.ok(code.includes('asStringValue'), 'projection code is emitted')
   t.assert.equal(stringify({ a: 'x', n: 1.5, extra: true }), '{"a":"x","n":1.5}')
+})
+
+test('native mechanism restores standalone nullable anyOf through a reference', t => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const schema = {
+    type: 'object',
+    definitions: { value: { anyOf: [{ type: 'string', pattern: '^[A-Z]+$' }, { type: 'null' }] } },
+    properties: { value: { $ref: '#/definitions/value' } }
+  }
+  const dir = fs.mkdtempSync(path.resolve('test/fixtures', 'nullable-anyof-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.plan(8)
+  for (const inlineValidators of [true, false]) {
+    const file = path.join(dir, `standalone-${inlineValidators}.js`)
+    const code = build(schema, { objectMechanism: 'native', mode: 'standalone', inlineValidators })
+    fs.writeFileSync(file, code)
+    const stringify = require(file)
+    t.assert.match(code, /asStringValue/)
+    t.assert.equal(stringify({ value: 'ABC' }), '{"value":"ABC"}')
+    t.assert.equal(stringify({ value: null }), '{"value":null}')
+    t.assert.deepStrictEqual(run(stringify, { value: 'a' }), run(build(schema), { value: 'a' }))
+  }
 })
 
 test('native mechanism: required keys not declared in properties still throw', t => {

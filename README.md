@@ -771,9 +771,17 @@ The projection covers schemas made only of:
 - the two-element forms `['string', 'null']`, `['number', 'null']` and
   `['boolean', 'null']` (in either order), with the same strict type dispatch
   as the default mechanism;
-- `array` whose `items` is one such schema (no tuples), nested to any depth.
+- `anyOf` with one `string`, `number`, `integer` or `boolean` branch (without
+  `const`, `$ref`, combinators or string format `unsafe`) and one `null` branch.
+  Branches are validated with Ajv in schema order. The only supported sibling
+  keyword of `anyOf` is `default`, when neither branch has its own default;
+- `array` whose `items` is one such schema (no tuples), unless
+  `largeArrayMechanism` is set to `'json-stringify'`.
 
-Each of them can be `nullable: true` and can have an `enum`.
+Objects, arrays and primitive schemas can be `nullable: true` and can have an
+`enum`.
+Objects whose required-property order would conflict with the native ordering
+of array-index keys keep the default mechanism.
 
 Each of them can also be reached through a `$ref`, to a definition of the same
 schema or to an external schema. Two kinds of `$ref` keep the default
@@ -783,9 +791,10 @@ annotations are fine). The same holds for a root schema that is itself a
 `$ref` with its `definitions` next to it.
 
 Any other schema silently uses the default mechanism, so the option is always
-safe to enable. The same holds when [`largeArrayMechanism`](#largearrays) is
-`'json-stringify'`: that mechanism hands the large arrays to `JSON.stringify`
-as they are, without applying the schema, so the projection is not used.
+safe to enable. The same holds for a schema that contains an array when
+[`largeArrayMechanism`](#largearrays) is `'json-stringify'`: that mechanism
+hands the large arrays to `JSON.stringify` as they are, without applying the
+schema, so the projection is not used.
 Where the projection is used also depends on the runtime:
 
 - Node.js 25+ (V8 has the `JSON.stringify` fast path): every schema listed above;
