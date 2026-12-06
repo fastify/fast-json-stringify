@@ -127,9 +127,20 @@ function loadValidator () {
 }
 
 // Only needed by schemas that merge and by objectMechanism: 'native'.
+// Kept in variables: a repeated require() is slow on Bun.
 let mergeSchemas = null
 function loadMergeSchemas () {
   return mergeSchemas || (mergeSchemas = require('./lib/merge-schemas'))
+}
+
+let MergeError = null
+function loadMergeError () {
+  return MergeError || (MergeError = require('@fastify/merge-json-schemas').MergeError)
+}
+
+let buildProjection = null
+function loadBuildProjection () {
+  return buildProjection || (buildProjection = require('./lib/projection').buildProjection)
 }
 
 function getMaxDepth (options) {
@@ -328,7 +339,7 @@ function resolveRef (context, location) {
     try {
       mergeLocations(context, mergedSchemaId, [location, ...siblingLocations])
     } catch (err) {
-      if (!(err instanceof require('@fastify/merge-json-schemas').MergeError)) throw err
+      if (!(err instanceof loadMergeError())) throw err
       return location
     }
     context.mergedRefsIds.set(mergedSchemaKey, mergedSchemaId)
@@ -580,7 +591,7 @@ function build (schema, options) {
   // mechanism arrays are not projectable (projectArrays), and a schema that
   // contains one is left to the string codegen below.
   if (context.objectMechanism === 'native' && projectionTier !== 0) {
-    projection = require('./lib/projection').buildProjection(location, {
+    projection = loadBuildProjection()(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
       validate: (location, input) => {
