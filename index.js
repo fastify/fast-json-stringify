@@ -183,60 +183,80 @@ function assertObjectDepth (schema, maxDepth, name) {
   return hasRef
 }
 
+function pushSchema (schemas, depths, schema, depth) {
+  if (typeof schema === 'object' && schema !== null) {
+    schemas.push(schema)
+    depths.push(depth)
+  }
+}
+
+function pushSchemaArray (schemas, depths, nestedSchemas, depth) {
+  if (Array.isArray(nestedSchemas)) {
+    for (const nestedSchema of nestedSchemas) {
+      schemas.push(nestedSchema)
+      depths.push(depth)
+    }
+  }
+}
+
+function pushSchemaMap (schemas, depths, nestedSchemas, depth) {
+  if (typeof nestedSchemas === 'object' && nestedSchemas !== null) {
+    for (const key of Object.keys(nestedSchemas)) {
+      schemas.push(nestedSchemas[key])
+      depths.push(depth)
+    }
+  }
+}
+
+// Keywords are read by name: a missing property is much cheaper to look up
+// by a constant key than by a computed one.
 function assertSchemaDepth (schema, maxDepth, name) {
-  const stack = [{ schema, depth: 0 }]
+  const schemas = [schema]
+  const depths = [0]
 
-  while (stack.length > 0) {
-    const entry = stack.pop()
-    const currentSchema = entry.schema
+  while (schemas.length > 0) {
+    const currentSchema = schemas.pop()
+    const depth = depths.pop()
 
-    if (entry.depth > maxDepth) {
+    if (depth > maxDepth) {
       throw schemaDepthError(maxDepth, name)
     }
 
     if (typeof currentSchema !== 'object' || currentSchema === null) continue
 
-    const nestedDepth = entry.depth + 1
+    const nestedDepth = depth + 1
 
-    for (const keyword of singleSchemaKeywords) {
-      if (typeof currentSchema[keyword] === 'object' && currentSchema[keyword] !== null) {
-        stack.push({ schema: currentSchema[keyword], depth: nestedDepth })
-      }
-    }
+    pushSchema(schemas, depths, currentSchema.additionalItems, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.additionalProperties, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.contains, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.else, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.if, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.not, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.propertyNames, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.then, nestedDepth)
 
-    for (const keyword of arraySchemaKeywords) {
-      const schemas = currentSchema[keyword]
-      if (Array.isArray(schemas)) {
-        for (const nestedSchema of schemas) {
-          stack.push({ schema: nestedSchema, depth: nestedDepth })
-        }
-      }
-    }
+    pushSchemaArray(schemas, depths, currentSchema.allOf, nestedDepth)
+    pushSchemaArray(schemas, depths, currentSchema.anyOf, nestedDepth)
+    pushSchemaArray(schemas, depths, currentSchema.oneOf, nestedDepth)
 
     const items = currentSchema.items
     if (Array.isArray(items)) {
-      for (const nestedSchema of items) {
-        stack.push({ schema: nestedSchema, depth: nestedDepth })
-      }
-    } else if (typeof items === 'object' && items !== null) {
-      stack.push({ schema: items, depth: nestedDepth })
+      pushSchemaArray(schemas, depths, items, nestedDepth)
+    } else {
+      pushSchema(schemas, depths, items, nestedDepth)
     }
 
-    for (const keyword of objectSchemaKeywords) {
-      const schemas = currentSchema[keyword]
-      if (typeof schemas === 'object' && schemas !== null) {
-        for (const key of Object.keys(schemas)) {
-          stack.push({ schema: schemas[key], depth: nestedDepth })
-        }
-      }
-    }
+    pushSchemaMap(schemas, depths, currentSchema.definitions, nestedDepth)
+    pushSchemaMap(schemas, depths, currentSchema.patternProperties, nestedDepth)
+    pushSchemaMap(schemas, depths, currentSchema.properties, nestedDepth)
 
     const dependencies = currentSchema.dependencies
     if (typeof dependencies === 'object' && dependencies !== null) {
       for (const key of Object.keys(dependencies)) {
         const dependency = dependencies[key]
         if (!Array.isArray(dependency)) {
-          stack.push({ schema: dependency, depth: nestedDepth })
+          schemas.push(dependency)
+          depths.push(nestedDepth)
         }
       }
     }
