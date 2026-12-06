@@ -923,10 +923,15 @@ function buildNonNullValueExpression (valueCode, input) {
 // JavaScriptCore then builds a single rope.
 function buildPropertyAppend (keyPrefix, value, input) {
   const expression = buildPropertyValueExpression(value, input)
-  return expression === null
-    ? `json += ${keyPrefix}
+  if (expression === null) {
+    return `json += ${keyPrefix}
         ${buildValueStatements(value, input)}`
-    : `json = json + ${keyPrefix} + ${expression}`
+  }
+  // the literal of a `const`: key and value are one literal
+  if (expression.startsWith('"')) {
+    return `json += ${JSON.stringify(JSON.parse(keyPrefix) + JSON.parse(expression))}`
+  }
+  return `json = json + ${keyPrefix} + ${expression}`
 }
 
 // The same when the key prefix starts with `{` or `,` depending on a flag: one
@@ -935,10 +940,15 @@ function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
   const commaPrefix = JSON.stringify(',' + keyColon)
   const openPrefix = JSON.stringify('{' + keyColon)
   const expression = buildPropertyValueExpression(value, input)
-  return expression === null
-    ? `json += ${commaFlag} ? ${commaPrefix} : ((${commaFlag} = true), ${openPrefix})
+  if (expression === null) {
+    return `json += ${commaFlag} ? ${commaPrefix} : ((${commaFlag} = true), ${openPrefix})
             ${buildValueStatements(value, input)}`
-    : `if (${commaFlag}) {
+  }
+  if (expression.startsWith('"')) {
+    const literal = keyColon + JSON.parse(expression)
+    return `json += ${commaFlag} ? ${JSON.stringify(',' + literal)} : ((${commaFlag} = true), ${JSON.stringify('{' + literal)})`
+  }
+  return `if (${commaFlag}) {
               json = json + ${commaPrefix} + ${expression}
             } else {
               ${commaFlag} = true
@@ -2079,7 +2089,7 @@ function buildValueStatements (value, input) {
     : value.code
 }
 
-// The serializer of a value as \`code\`. With \`nullable\` it is the serializer
+// The serializer of a value as `code`. With `nullable` it is the serializer
 // of a value that is not null, and null is left to the caller.
 function buildNonNullValue (context, location, input) {
   let schema = location.schema
