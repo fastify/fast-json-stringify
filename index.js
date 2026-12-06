@@ -1738,9 +1738,12 @@ function buildSingleTypeSerializer (context, location, input) {
 // still fits under maxDepth. Nothing is skipped once two locations share a
 // location string.
 function detectRecursiveSchemas (context, location) {
-  const pathStack = new Set()
+  // Per location string: its index in the arrays below
   const visited = new Map()
-  const heights = new Map()
+  const visitedLocations = []
+  const visitedOnPath = []
+  const visitedHeights = []
+  const pathStack = []
   let pathStackHits = 0
   let unambiguous = true
 
@@ -1788,33 +1791,35 @@ function detectRecursiveSchemas (context, location) {
     const jsonPointer = location.jsonPointer
     const fullPath = `${schemaId}#${jsonPointer}`
 
-    if (pathStack.has(fullPath)) {
+    let index = visited.get(fullPath)
+    if (index === undefined) {
+      index = visitedLocations.length
+      visited.set(fullPath, index)
+      visitedLocations.push(location)
+      visitedOnPath.push(true)
+      visitedHeights.push(-1)
+    } else if (visitedOnPath[index]) {
       // Mark all nodes in the current path that are part of the cycle
-      let inCycle = false
-      for (const p of pathStack) {
-        if (p === fullPath) inCycle = true
-        if (inCycle) context.recursivePaths.add(p)
+      const pathStackLength = pathStack.length
+      for (let i = pathStack.indexOf(fullPath); i < pathStackLength; i++) {
+        context.recursivePaths.add(pathStack[i])
       }
-      context.recursivePaths.add(fullPath)
       pathStackHits++
       return depth
-    }
-
-    const known = visited.get(fullPath)
-    if (known === undefined) {
-      visited.set(fullPath, location)
     } else {
+      const known = visitedLocations[index]
       unambiguous = unambiguous && known.schema === schema && known.schemaId === schemaId
-      const height = heights.get(fullPath)
-      if (unambiguous && height !== undefined && depth + height <= context.maxDepth) {
+      const height = visitedHeights[index]
+      if (unambiguous && height !== -1 && depth + height <= context.maxDepth) {
         return depth + height
       }
+      visitedOnPath[index] = true
     }
 
     const pathStackHitsBefore = pathStackHits
     const unmemoizedMergesBefore = context.unmemoizedMerges
     let deepest = depth
-    pathStack.add(fullPath)
+    pathStack.push(fullPath)
 
     if (schema.$ref) {
       try {
@@ -1867,9 +1872,10 @@ function detectRecursiveSchemas (context, location) {
       }
     }
 
-    pathStack.delete(fullPath)
+    pathStack.pop()
+    visitedOnPath[index] = false
     if (pathStackHits === pathStackHitsBefore && context.unmemoizedMerges === unmemoizedMergesBefore) {
-      heights.set(fullPath, deepest - depth)
+      visitedHeights[index] = deepest - depth
     }
     return deepest
   }
