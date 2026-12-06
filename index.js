@@ -53,29 +53,6 @@ const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
 const INTEGER_ARRAY_FAST_PATH = { condition: 'Number.isInteger(v)', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer }
 const NUMBER_ARRAY_FAST_PATH = { condition: 'typeof v === \'number\' && v === v', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.number }
 
-const singleSchemaKeywords = [
-  'additionalItems',
-  'additionalProperties',
-  'contains',
-  'else',
-  'if',
-  'not',
-  'propertyNames',
-  'then'
-]
-
-const arraySchemaKeywords = [
-  'allOf',
-  'anyOf',
-  'oneOf'
-]
-
-const objectSchemaKeywords = [
-  'definitions',
-  'patternProperties',
-  'properties'
-]
-
 const serializerFns = `
 const {
   asString,
@@ -1743,6 +1720,37 @@ function detectRecursiveSchemas (context, location) {
   let pathStackHits = 0
   let unambiguous = true
 
+  // The three below walk the schema(s) under `keyword`, when it holds any, and
+  // return the depth of the deepest location walked (0 when there is none).
+  function traverseSchema (location, schema, keyword, depth) {
+    return typeof schema === 'object' && schema !== null
+      ? traverse(location.getPropertyLocation(keyword), depth)
+      : 0
+  }
+
+  function traverseSchemaArray (location, schemas, keyword, depth) {
+    let deepest = 0
+    if (Array.isArray(schemas)) {
+      const schemasLocation = location.getPropertyLocation(keyword)
+      const schemasLength = schemas.length
+      for (let i = 0; i < schemasLength; i++) {
+        deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(i), depth))
+      }
+    }
+    return deepest
+  }
+
+  function traverseSchemaMap (location, schemas, keyword, depth) {
+    let deepest = 0
+    if (typeof schemas === 'object' && schemas !== null) {
+      const schemasLocation = location.getPropertyLocation(keyword)
+      for (const key in schemas) {
+        deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(key), depth))
+      }
+    }
+    return deepest
+  }
+
   // Returns the depth of the deepest location walked from this one.
   function traverse (location, depth) {
     const schema = location.schema
@@ -1796,43 +1804,34 @@ function detectRecursiveSchemas (context, location) {
 
     const nestedDepth = depth + 1
 
-    for (const keyword of singleSchemaKeywords) {
-      if (typeof schema[keyword] === 'object' && schema[keyword] !== null) {
-        deepest = Math.max(deepest, traverse(location.getPropertyLocation(keyword), nestedDepth))
-      }
-    }
-
-    for (const keyword of arraySchemaKeywords) {
-      const schemas = schema[keyword]
-      if (Array.isArray(schemas)) {
-        const schemasLocation = location.getPropertyLocation(keyword)
-        const schemasLength = schemas.length
-        for (let i = 0; i < schemasLength; i++) {
-          deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(i), nestedDepth))
-        }
-      }
-    }
+    deepest = Math.max(
+      deepest,
+      traverseSchema(location, schema.additionalItems, 'additionalItems', nestedDepth),
+      traverseSchema(location, schema.additionalProperties, 'additionalProperties', nestedDepth),
+      traverseSchema(location, schema.contains, 'contains', nestedDepth),
+      traverseSchema(location, schema.else, 'else', nestedDepth),
+      traverseSchema(location, schema.if, 'if', nestedDepth),
+      traverseSchema(location, schema.not, 'not', nestedDepth),
+      traverseSchema(location, schema.propertyNames, 'propertyNames', nestedDepth),
+      traverseSchema(location, schema.then, 'then', nestedDepth),
+      traverseSchemaArray(location, schema.allOf, 'allOf', nestedDepth),
+      traverseSchemaArray(location, schema.anyOf, 'anyOf', nestedDepth),
+      traverseSchemaArray(location, schema.oneOf, 'oneOf', nestedDepth)
+    )
 
     const items = schema.items
     if (Array.isArray(items)) {
-      const itemsLocation = location.getPropertyLocation('items')
-      const itemsLength = items.length
-      for (let i = 0; i < itemsLength; i++) {
-        deepest = Math.max(deepest, traverse(itemsLocation.getPropertyLocation(i), nestedDepth))
-      }
-    } else if (typeof items === 'object' && items !== null) {
-      deepest = Math.max(deepest, traverse(location.getPropertyLocation('items'), nestedDepth))
+      deepest = Math.max(deepest, traverseSchemaArray(location, items, 'items', nestedDepth))
+    } else {
+      deepest = Math.max(deepest, traverseSchema(location, items, 'items', nestedDepth))
     }
 
-    for (const keyword of objectSchemaKeywords) {
-      const schemas = schema[keyword]
-      if (typeof schemas === 'object' && schemas !== null) {
-        const schemasLocation = location.getPropertyLocation(keyword)
-        for (const key in schemas) {
-          deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(key), nestedDepth))
-        }
-      }
-    }
+    deepest = Math.max(
+      deepest,
+      traverseSchemaMap(location, schema.definitions, 'definitions', nestedDepth),
+      traverseSchemaMap(location, schema.patternProperties, 'patternProperties', nestedDepth),
+      traverseSchemaMap(location, schema.properties, 'properties', nestedDepth)
+    )
 
     const dependencies = schema.dependencies
     if (typeof dependencies === 'object' && dependencies !== null) {
