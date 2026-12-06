@@ -195,11 +195,13 @@ declare namespace build {
     largeArrayMechanism?: 'default' | 'json-stringify'
     /**
      * Specify how objects should be stringified. `'native'` projects the
-     * input into schema-shaped scratch objects and delegates to the native
-     * `JSON.stringify`. Effective on Node.js 25+ only (no-op on older
-     * runtimes); schemas it cannot project silently use the default mechanism.
+     * input into schema-shaped objects and delegates to the native
+     * `JSON.stringify`: on Node.js 25+ for every schema it can project, on
+     * Node.js 22 and 24 for the schemas made mostly of strings. The other
+     * schemas use the generated code of `'default'`, which builds the JSON
+     * text property by property and was the default up to v7.
      *
-     * @default 'default'
+     * @default 'native'
      */
     objectMechanism?: 'default' | 'native'
     /**
