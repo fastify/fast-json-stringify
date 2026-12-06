@@ -460,6 +460,15 @@ function resolveValidatorSchemaRef (context, location) {
   return schemaRef
 }
 
+// functions.join('\n') as a rope: the source is copied once, when compiled
+function joinFunctions (functions) {
+  let code = ''
+  for (let i = 0; i < functions.length; i++) {
+    code += i === 0 ? functions[i] : '\n' + functions[i]
+  }
+  return code
+}
+
 function build (schema, options) {
   options = options || {}
 
@@ -618,7 +627,7 @@ function build (schema, options) {
     contextFunctionCode += projection
   } else if (code === 'json += anonymous0(input)') {
     contextFunctionCode += `
-    ${context.functions.join('\n')}
+    ${joinFunctions(context.functions)}
     const main = anonymous0
     return main
     `
@@ -629,7 +638,7 @@ function build (schema, options) {
       ${code}
       return json
     }
-    ${context.functions.join('\n')}
+    ${joinFunctions(context.functions)}
     return main
     `
   }
