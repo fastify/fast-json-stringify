@@ -6,8 +6,6 @@ const { RefResolver } = require('json-schema-ref-resolver')
 const { MergeError } = require('@fastify/merge-json-schemas')
 
 const Serializer = require('./lib/serializer')
-const Validator = require('./lib/validator')
-const { escapeRefForAjv } = Validator
 const { buildProjection } = require('./lib/projection')
 const Location = require('./lib/location')
 const validate = require('./lib/schema-validator')
@@ -124,6 +122,12 @@ const IGNORED_REF_SIBLING_KEYWORDS = new Set([
 ])
 
 let schemaIdCounter = 0
+
+// Ajv is most of the load time and few schemas need it: loaded on first use.
+let Validator = null
+function loadValidator () {
+  return Validator || (Validator = require('./lib/validator'))
+}
 
 function getMaxDepth (options) {
   const maxDepth = options.maxDepth === undefined ? DEFAULT_MAX_DEPTH : options.maxDepth
@@ -388,7 +392,7 @@ function getSafeSchemaRef (context, location) {
 // target exists), so it is escaped for Ajv here, once at build time, rather
 // than on every validate() call at serialization time.
 function getValidatorSchemaRef (context, location) {
-  return escapeRefForAjv(resolveValidatorSchemaRef(context, location))
+  return loadValidator().escapeRefForAjv(resolveValidatorSchemaRef(context, location))
 }
 
 // The expression that validates `input` against `schemaRef` in the generated
@@ -639,7 +643,7 @@ function build (schema, options) {
     options.mode === 'debug'
 
   const validator = needsValidator
-    ? new Validator(
+    ? new (loadValidator())(
       options.ajv,
       options.mode === 'standalone' && options.inlineValidators
     )
