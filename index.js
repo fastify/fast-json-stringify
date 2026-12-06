@@ -115,8 +115,12 @@ function schemaDepthError (maxDepth, name) {
   return new Error(`${prefix}schema exceeds maximum depth of ${maxDepth}`)
 }
 
+// What assertObjectDepth reports about the objects it walked
+const HAS_REF = 1
+const HAS_ID = 2
+
 function assertObjectDepth (schema, maxDepth, name) {
-  if (typeof schema !== 'object' || schema === null) return false
+  if (typeof schema !== 'object' || schema === null) return 0
 
   // Iterative depth-first walk. `values` and `depths` hold the pending nodes.
   // `path[d]` is the ancestor at depth d of the current node, so a node that
@@ -125,7 +129,7 @@ function assertObjectDepth (schema, maxDepth, name) {
   const values = [schema]
   const depths = [0]
   const path = []
-  let hasRef = false
+  let flags = 0
 
   while (values.length > 0) {
     const value = values.pop()
@@ -144,10 +148,15 @@ function assertObjectDepth (schema, maxDepth, name) {
     }
     path.push(value)
 
+    // Read the way RefResolver.addSchema reads it, on the same objects
+    if (value.$id !== undefined) {
+      flags |= HAS_ID
+    }
+
     for (const key in value) {
       const child = value[key]
       if (key === '$ref' && typeof child === 'string') {
-        hasRef = true
+        flags |= HAS_REF
       }
       // Primitive values cannot contain cycles or contribute object depth.
       if (typeof child === 'object' && child !== null) {
@@ -157,7 +166,7 @@ function assertObjectDepth (schema, maxDepth, name) {
     }
   }
 
-  return hasRef
+  return flags
 }
 
 function pushSchema (schemas, depths, schema, depth) {
@@ -281,7 +290,7 @@ function resolveRef (context, location) {
     const schemaId = ref.slice(0, hashIndex) || location.schemaId
     const jsonPointer = ref.slice(hashIndex) || '#'
 
-    const schema = context.refResolver.getSchema(schemaId, jsonPointer)
+    const schema = getRefResolver(context).getSchema(schemaId, jsonPointer)
     if (schema === null) {
       throw new Error(`Cannot find reference "${ref}"`)
     }
@@ -356,8 +365,18 @@ function getSchemaDependencies (refResolver, schemaId) {
   return dependencies
 }
 
+// The RefResolver of a build, created with the root schema registered in it
+// the first time it is needed (see build()).
+function getRefResolver (context) {
+  if (context.refResolver === null) {
+    context.refResolver = new RefResolver()
+    context.refResolver.addSchema(context.schema, context.rootSchemaId)
+  }
+  return context.refResolver
+}
+
 function getMergedLocation (context, mergedSchemaId) {
-  const mergedSchema = context.refResolver.getSchema(mergedSchemaId, '#')
+  const mergedSchema = getRefResolver(context).getSchema(mergedSchemaId, '#')
   return new Location(mergedSchema, mergedSchemaId, '#')
 }
 
@@ -436,12 +455,12 @@ function resolveValidatorSchemaRef (context, location) {
   if (
     (isBareRef || isNamedFragmentRef || isJsonPointerRef) &&
     refSchemaId &&
-    context.refResolver.hasSchema(refSchemaId)
+    getRefResolver(context).hasSchema(refSchemaId)
   ) {
-    const refSchema = context.refResolver.getSchema(refSchemaId)
+    const refSchema = getRefResolver(context).getSchema(refSchemaId)
     const refSubSchema = isBareRef
       ? refSchema
-      : context.refResolver.getSchema(refSchemaId, refJsonPointer)
+      : getRefResolver(context).getSchema(refSchemaId, refJsonPointer)
     const hasRelativeSchemaId = (
       typeof refSchema.$id === 'string' &&
       refSchema.$id.charAt(0) === '#'
@@ -472,7 +491,8 @@ function build (schema, options) {
   const maxDepth = getMaxDepth(options)
   // assertObjectDepth also reports whether any $ref appears; recursive-schema
   // detection is only needed when $ref can form cycles.
-  let hasRef = assertObjectDepth(schema, maxDepth)
+  const schemaFlags = assertObjectDepth(schema, maxDepth)
+  let hasRef = (schemaFlags & HAS_REF) !== 0
   assertSchemaDepth(schema, maxDepth)
   isValidSchema(schema)
 
@@ -481,7 +501,8 @@ function build (schema, options) {
     functionsCounter: 0,
     functionsNamesBySchema: new Map(),
     options,
-    refResolver: new RefResolver(),
+    schema,
+    refResolver: null,
     rootSchemaId: schema.$id || `__fjs_root_${schemaIdCounter++}`,
     validatorSchemasIds: new Set(),
     validatorSchemaRefs: new Set(),
@@ -499,22 +520,24 @@ function build (schema, options) {
     uid: 0
   }
 
-  const schemaId = getSchemaId(schema, context.rootSchemaId)
-  if (!context.refResolver.hasSchema(schemaId)) {
-    context.refResolver.addSchema(schema, context.rootSchemaId)
+  // Without an $id anywhere, registering the schema cannot throw: leave it to
+  // the first use of the resolver (see getRefResolver()).
+  if ((schemaFlags & HAS_ID) !== 0) {
+    getRefResolver(context)
   }
 
   if (options.schema) {
+    const refResolver = getRefResolver(context)
     for (const key in options.schema) {
       const schema = options.schema[key]
       const schemaId = getSchemaId(schema, key)
-      if (!context.refResolver.hasSchema(schemaId)) {
-        if (assertObjectDepth(schema, maxDepth, key)) {
+      if (!refResolver.hasSchema(schemaId)) {
+        if ((assertObjectDepth(schema, maxDepth, key) & HAS_REF) !== 0) {
           hasRef = true
         }
         assertSchemaDepth(schema, maxDepth, key)
         isValidSchema(schema, key)
-        context.refResolver.addSchema(schema, key)
+        refResolver.addSchema(schema, key)
       }
     }
   }
@@ -658,12 +681,13 @@ function build (schema, options) {
 
   if (validator !== null) {
     for (const schemaId of context.validatorSchemasIds) {
-      const schema = context.refResolver.getSchema(schemaId)
-      validator.addSchema(schema, schemaId, context.refResolver)
+      const refResolver = getRefResolver(context)
+      const schema = refResolver.getSchema(schemaId)
+      validator.addSchema(schema, schemaId, refResolver)
 
-      const dependencies = getSchemaDependencies(context.refResolver, schemaId)
+      const dependencies = getSchemaDependencies(refResolver, schemaId)
       for (const [schemaId, schema] of Object.entries(dependencies)) {
-        validator.addSchema(schema, schemaId, context.refResolver)
+        validator.addSchema(schema, schemaId, refResolver)
       }
     }
 
@@ -1105,7 +1129,7 @@ function mergeLocations (context, mergedSchemaId, mergedLocations) {
   const mergedSchema = mergeSchemas(mergedSchemas)
   const mergedLocation = new Location(mergedSchema, mergedSchemaId)
 
-  context.refResolver.addSchema(mergedSchema, mergedSchemaId)
+  getRefResolver(context).addSchema(mergedSchema, mergedSchemaId)
   return mergedLocation
 }
 
