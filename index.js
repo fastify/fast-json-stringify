@@ -50,16 +50,24 @@ const nodeMajor = Number.parseInt(process.versions.node, 10)
 const PROJECTION_TIER = Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY) + Number(nodeMajor >= 22)
 const PRIMITIVE_FAST_PATH_MIN_LENGTH = [{ integer: 3e5, number: 3e5, string: 128 }, { integer: 512, number: 128, string: 8 }][+(nodeMajor >= 22)]
 const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
-// Short arrays (V8 >= 13.8): booleans from 16 items are copied and handed to
-// JSON.stringify by a function of their own. An array function that keeps
-// missing only tries one call in 64.
+// Short arrays (V8 >= 13.8): booleans from 16 items and integers under 2^20
+// are copied and handed to JSON.stringify by a function of their own. An array
+// function that keeps missing only tries one call in 64.
 const NO_SHORT_ARRAY_FAST_PATH = { enabled: 0, minLength: 0, range: '', condition: '', store: '', copy: '', template: '' }
 const SHORT_ARRAY_FAST_PATH_MIN_LENGTH = 16
 const INTEGER_ARRAY_FAST_PATH = {
   condition: 'Number.isInteger(v)',
   minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer,
-  long: 1,
-  short: NO_SHORT_ARRAY_FAST_PATH
+  long: [1, 1, 2][PROJECTION_TIER],
+  short: [NO_SHORT_ARRAY_FAST_PATH, NO_SHORT_ARRAY_FAST_PATH, {
+    enabled: 1,
+    minLength: SHORT_ARRAY_FAST_PATH_MIN_LENGTH,
+    range: `arrayLength < ${PRIMITIVE_FAST_PATH_MIN_LENGTH.integer}`,
+    condition: 'typeof v === \'number\' && (v | 0) === v && v < 1048576 && v > -1048576',
+    store: 'v | 0',
+    copy: 'TEMPLATE.slice(0, arrayLength)',
+    template: 'integer'
+  }][PROJECTION_TIER]
 }
 const NUMBER_ARRAY_FAST_PATH = { condition: 'typeof v === \'number\' && v === v', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.number, long: 1, short: NO_SHORT_ARRAY_FAST_PATH }
 // Booleans win at every length from 16, on V8 >= 13.8 only.
@@ -1411,10 +1419,8 @@ function buildArray (context, location, input) {
         }
         `
         functionCode = ['', shortFunctionCode][short.enabled] + functionCode + ['', shortCode][short.enabled]
-        functionCode += ['', `
-        // Copying small arrays costs more than the existing loop.
-        if (typeof arrayLength === 'number' && arrayLength >= ${fastPath.minLength} && Number.isInteger(arrayLength) && arrayLength <= 0xffffffff) {
-          const copy = new Array(arrayLength)
+        const longCondition = `typeof arrayLength === 'number' && arrayLength >= ${fastPath.minLength} && Number.isInteger(arrayLength) && arrayLength <= 0xffffffff`
+        const longBody = `const copy = new Array(arrayLength)
           // V8's side-effect-free JSON.stringify fast path (V8 >= 13.8) requires
           // the standard Array.prototype; a null prototype halves its throughput.
           // Only detach the prototype when a toJSON hook would otherwise be called.
@@ -1437,7 +1443,21 @@ function buildArray (context, location, input) {
             }
             copy[i] = v
           }
-          return JSON.stringify(copy)
+          return JSON.stringify(copy)`
+        // long: 0 none, 1 inside the array function, 2 a function of its own
+        functionCode = ['', '', `
+        function ${functionName}_long (obj, arrayLength) {
+          let json
+          ${longBody}
+        }
+        `][fastPath.long] + functionCode + ['', `
+        // Copying small arrays costs more than the existing loop.
+        if (${longCondition}) {
+          ${longBody}
+        }
+      `, `
+        if (${longCondition}) {
+          return ${functionName}_long(obj, arrayLength)
         }
       `][fastPath.long]
       }
