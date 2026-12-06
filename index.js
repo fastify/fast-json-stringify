@@ -318,6 +318,9 @@ function resolveRef (context, location) {
   let mergedSchemaId = context.mergedRefsIds.get(mergedSchemaKey)
   if (mergedSchemaId === undefined) {
     mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+    // Until the merge is memoized below, resolving this $ref again takes
+    // another id: detectRecursiveSchemas must not skip a repeat of this call.
+    context.unmemoizedMerges++
     try {
       mergeLocations(context, mergedSchemaId, [location, ...siblingLocations])
     } catch (err) {
@@ -325,6 +328,7 @@ function resolveRef (context, location) {
       return location
     }
     context.mergedRefsIds.set(mergedSchemaKey, mergedSchemaId)
+    context.unmemoizedMerges--
   }
 
   return getMergedLocation(context, mergedSchemaId)
@@ -478,6 +482,7 @@ function build (schema, options) {
     validatorFunctions: new Map(),
     mergedSchemasIds: new Map(),
     mergedRefsIds: new Map(),
+    unmemoizedMerges: 0,
     maxDepth,
     recursiveSchemas: new Set(),
     recursivePaths: new Set(),
@@ -1697,11 +1702,22 @@ function buildSingleTypeSerializer (context, location, input) {
   }
 }
 
+// Finds the locations that are part of a cycle. A subtree walked without
+// consequences (no location of the path stack met, no failed merge) is
+// remembered with its height and skipped the next time, where that height
+// still fits under maxDepth. Nothing is skipped once two locations share a
+// location string.
 function detectRecursiveSchemas (context, location) {
   const pathStack = new Set()
+  const visited = new Map()
+  const heights = new Map()
+  let pathStackHits = 0
+  let unambiguous = true
+
+  // Returns the depth of the deepest location walked from this one.
   function traverse (location, depth) {
     const schema = location.schema
-    if (!schema || typeof schema !== 'object') return
+    if (!schema || typeof schema !== 'object') return 0
 
     if (depth > context.maxDepth) {
       throw schemaDepthError(context.maxDepth)
@@ -1719,14 +1735,30 @@ function detectRecursiveSchemas (context, location) {
         if (inCycle) context.recursivePaths.add(p)
       }
       context.recursivePaths.add(fullPath)
-      return
+      pathStackHits++
+      return depth
     }
+
+    const known = visited.get(fullPath)
+    if (known === undefined) {
+      visited.set(fullPath, location)
+    } else {
+      unambiguous = unambiguous && known.schema === schema && known.schemaId === schemaId
+      const height = heights.get(fullPath)
+      if (unambiguous && height !== undefined && depth + height <= context.maxDepth) {
+        return depth + height
+      }
+    }
+
+    const pathStackHitsBefore = pathStackHits
+    const unmemoizedMergesBefore = context.unmemoizedMerges
+    let deepest = depth
     pathStack.add(fullPath)
 
     if (schema.$ref) {
       try {
         const res = resolveRef(context, location)
-        traverse(res, depth)
+        deepest = Math.max(deepest, traverse(res, depth))
       } catch (err) {
         if (!err.message.startsWith('Cannot find reference')) throw err
         // Validation will handle missing refs later
@@ -1737,7 +1769,7 @@ function detectRecursiveSchemas (context, location) {
 
     for (const keyword of singleSchemaKeywords) {
       if (typeof schema[keyword] === 'object' && schema[keyword] !== null) {
-        traverse(location.getPropertyLocation(keyword), nestedDepth)
+        deepest = Math.max(deepest, traverse(location.getPropertyLocation(keyword), nestedDepth))
       }
     }
 
@@ -1747,7 +1779,7 @@ function detectRecursiveSchemas (context, location) {
         const schemasLocation = location.getPropertyLocation(keyword)
         const schemasLength = schemas.length
         for (let i = 0; i < schemasLength; i++) {
-          traverse(schemasLocation.getPropertyLocation(i), nestedDepth)
+          deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(i), nestedDepth))
         }
       }
     }
@@ -1757,10 +1789,10 @@ function detectRecursiveSchemas (context, location) {
       const itemsLocation = location.getPropertyLocation('items')
       const itemsLength = items.length
       for (let i = 0; i < itemsLength; i++) {
-        traverse(itemsLocation.getPropertyLocation(i), nestedDepth)
+        deepest = Math.max(deepest, traverse(itemsLocation.getPropertyLocation(i), nestedDepth))
       }
     } else if (typeof items === 'object' && items !== null) {
-      traverse(location.getPropertyLocation('items'), nestedDepth)
+      deepest = Math.max(deepest, traverse(location.getPropertyLocation('items'), nestedDepth))
     }
 
     for (const keyword of objectSchemaKeywords) {
@@ -1768,7 +1800,7 @@ function detectRecursiveSchemas (context, location) {
       if (typeof schemas === 'object' && schemas !== null) {
         const schemasLocation = location.getPropertyLocation(keyword)
         for (const key in schemas) {
-          traverse(schemasLocation.getPropertyLocation(key), nestedDepth)
+          deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(key), nestedDepth))
         }
       }
     }
@@ -1778,12 +1810,16 @@ function detectRecursiveSchemas (context, location) {
       const dependenciesLocation = location.getPropertyLocation('dependencies')
       for (const key in dependencies) {
         if (!Array.isArray(dependencies[key])) {
-          traverse(dependenciesLocation.getPropertyLocation(key), nestedDepth)
+          deepest = Math.max(deepest, traverse(dependenciesLocation.getPropertyLocation(key), nestedDepth))
         }
       }
     }
 
     pathStack.delete(fullPath)
+    if (pathStackHits === pathStackHitsBefore && context.unmemoizedMerges === unmemoizedMergesBefore) {
+      heights.set(fullPath, deepest - depth)
+    }
+    return deepest
   }
   traverse(location, 0)
 }
