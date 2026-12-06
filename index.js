@@ -922,6 +922,23 @@ function buildPropertyAppend (keyPrefix, valueCode, input) {
     : `json = json + ${keyPrefix} + ${expression}`
 }
 
+// The same when the key prefix starts with `{` or `,` depending on a flag: one
+// statement per prefix, each with a literal.
+function buildOptionalPropertyAppend (commaFlag, keyColon, valueCode, input) {
+  const commaPrefix = JSON.stringify(',' + keyColon)
+  const openPrefix = JSON.stringify('{' + keyColon)
+  const expression = buildPropertyValueExpression(valueCode, input)
+  return expression === null
+    ? `json += ${commaFlag} ? ${commaPrefix} : ((${commaFlag} = true), ${openPrefix})
+            ${valueCode}`
+    : `if (${commaFlag}) {
+              json = json + ${commaPrefix} + ${expression}
+            } else {
+              ${commaFlag} = true
+              json = json + ${openPrefix} + ${expression}
+            }`
+}
+
 function buildInnerObject (context, location, objVar, isReturnForm) {
   const schema = location.schema
 
@@ -1030,8 +1047,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const addProperty = () => {
         const valueCode = buildValue(context, propertyLocation, value)
         return needsRuntimeComma
-          ? `json += addComma_${localUid} ? ${JSON.stringify(',' + keyColon)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + keyColon)})
-            ${valueCode}`
+          ? buildOptionalPropertyAppend(`addComma_${localUid}`, keyColon, valueCode, value)
           : buildPropertyAppend(JSON.stringify('{' + keyColon), valueCode, value)
       }
 
