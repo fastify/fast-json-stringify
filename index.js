@@ -1071,18 +1071,18 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
           }`
 
       if (defaultValue !== undefined) {
-        const defaultValueLiteral = JSON.stringify(sanitizedKey + ':' + JSON.stringify(defaultValue))
+        const defaultProperty = sanitizedKey + ':' + JSON.stringify(defaultValue)
         if (needsRuntimeComma) {
+          // The default is a literal, so the comma or the brace is folded into it
           code += ` else {
-            ${addComma}
-            json += ${defaultValueLiteral}
+            json += addComma_${localUid} ? ${JSON.stringify(',' + defaultProperty)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + defaultProperty)})
           }
           `
         } else {
           // Single optional property with default: `{` is folded into the
           // default literal so the absent branch still opens the object.
           code += ` else {
-            json += ${JSON.stringify('{' + sanitizedKey + ':' + JSON.stringify(defaultValue))}
+            json += ${JSON.stringify('{' + defaultProperty)}
           }
           `
         }
