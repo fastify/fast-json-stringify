@@ -396,19 +396,67 @@ function getValidatorSchemaRef (context, location) {
 // (Ajv normalizes the ref and walks its registries on every call), so each ref
 // gets one variable in the serializer scope that holds its validation function.
 // It is filled on first use: the schema is still compiled lazily, as before.
-function buildValidation (context, schemaRef, input) {
+function getValidatorName (context, schemaRef) {
   let name = context.validatorFunctions.get(schemaRef)
   if (name === undefined) {
     name = `validate_${context.validatorFunctions.size}`
     context.validatorFunctions.set(schemaRef, name)
   }
-  return `(${name} || (${name} = validator.getSchemaValidator(${JSON.stringify(schemaRef)})))(${input})`
+  return name
+}
+
+function buildValidator (name, schemaRef) {
+  return `(${name} || (${name} = validator.getSchemaValidator(${JSON.stringify(schemaRef)})))`
+}
+
+function buildValidation (context, schemaRef, input) {
+  return `${buildValidator(getValidatorName(context, schemaRef), schemaRef)}(${input})`
 }
 
 function buildBranchValidation (context, location, input) {
   const schemaRef = getValidatorSchemaRef(context, location)
   context.validatorSchemaRefs.add(schemaRef)
   return buildValidation(context, schemaRef, input)
+}
+
+// The type checks Ajv generates with its default options.
+const AJV_TYPE_TESTS = {
+  string: (data) => `typeof ${data} === "string"`,
+  number: (data) => `(typeof ${data} == "number" && isFinite(${data}))`,
+  integer: (data) => `(typeof ${data} == "number" && !(${data} % 1) && !isNaN(${data}) && isFinite(${data}))`,
+  boolean: (data) => `typeof ${data} === "boolean"`,
+  null: (data) => `${data} === null`,
+  array: (data) => `Array.isArray(${data})`,
+  object: (data) => `(${data} && typeof ${data} == "object" && !Array.isArray(${data}))`,
+  // fjs_type: an object with toJSON passes for a string
+  toJSON: (data) => `(${data} && typeof ${data} == "object" && !Array.isArray(${data}) && typeof ${data}.toJSON === "function")`
+}
+
+const TYPE_ONLY_KEYWORDS = new Set(['type', 'nullable'])
+
+// Tests the type of an anyOf/oneOf branch before calling its validator: a
+// failed validation allocates an error. A branch with only `type` needs no
+// validator call. Only with the default Ajv options.
+function buildTypedBranchValidation (context, location, input) {
+  const schema = location.schema
+  if (context.options.ajv !== undefined || schema.type === undefined || schema.$ref !== undefined) {
+    return buildBranchValidation(context, location, input)
+  }
+
+  const types = new Set([].concat(schema.type))
+  if (types.has('string') && !types.has('object')) types.add('toJSON')
+  if (schema.nullable === true) types.add('null')
+
+  const typeOnly = Object.keys(schema).every((keyword) => TYPE_ONLY_KEYWORDS.has(keyword))
+  // the validator reads toJSON itself
+  if (!typeOnly && types.delete('toJSON')) types.add('object')
+
+  const schemaRef = getValidatorSchemaRef(context, location)
+  context.validatorSchemaRefs.add(schemaRef)
+  const name = getValidatorName(context, schemaRef)
+  const typeTest = Array.from(types, (type) => AJV_TYPE_TESTS[type](input)).join(' || ')
+
+  return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
 }
 
 function resolveValidatorSchemaRef (context, location) {
@@ -1925,7 +1973,7 @@ function buildOneOf (context, location, input) {
     }
 
     code += `
-      ${index === 0 ? 'if' : 'else if'}(${buildBranchValidation(context, optionLocation, input)}) {
+      ${index === 0 ? 'if' : 'else if'}(${buildTypedBranchValidation(context, optionLocation, input)}) {
         ${nestedResult}
       }
     `
