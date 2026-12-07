@@ -1031,6 +1031,85 @@ test('native mechanism: array index property names keep the order of the default
   t.assert.ok(build(schemas[2], { objectMechanism: 'native', mode: 'debug' }).code.includes('asStringValue'))
 })
 
+test('native mechanism: arrays of numbers of any length match the default mechanism', t => {
+  class List extends Array {}
+  const holes = new Array(12)
+  holes[0] = 'a'
+  holes[11] = 'b'
+  const frozen = Object.freeze(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 1])
+  const withGetter = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+  let reads = 0
+  Object.defineProperty(withGetter, 4, { get () { reads++; return 4.5 }, enumerable: true })
+  const ownConstructor = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
+  ownConstructor.constructor = List
+  const date = new Date(Date.UTC(2026, 0, 2, 3, 4, 5))
+  const repeat = (n, f) => Array.from({ length: n }, (_, i) => f(i))
+
+  const arrays = [
+    [],
+    ['only one'],
+    repeat(7, (i) => 'short ' + i),
+    repeat(8, (i) => 'string ' + i),
+    repeat(40, (i) => 'quote " and \\ ' + i),
+    repeat(8, (i) => i * 1.5),
+    repeat(40, (i) => i - 20),
+    // elements to convert, in the first position and in the others
+    [1, 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'],
+    ['a', 2, null, date, /re/, true, { toString () { return 'custom' } }, 'h', 'i'],
+    ['1', 2, '3.5', true, null, 6, 7, 8, 9],
+    [1, 2, '3.5', true, null, 6, 7, 8, 9],
+    [1, 2, 3, 4, 5, 6, 7, 8, Infinity, -Infinity, -0],
+    [1, 2, 3, 4, 5, 6, 7, 8, NaN],
+    [NaN, 2, 3, 4, 5, 6, 7, 8, 9],
+    [1, 2, 3, 4, 5, 6, 7, 8, 'not a number'],
+    [1, 2, 3, 4, 5, 6, 7, 8, undefined],
+    ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', undefined],
+    holes,
+    frozen,
+    withGetter,
+    ownConstructor,
+    List.from(repeat(9, (i) => 'subclass ' + i)),
+    List.from(repeat(9, (i) => i)),
+    [1, 2, 3, 4, 5, 6, 7, 8, 1.5, 2.7, '9', 10n],
+    [1.5, 2, 3, 4, 5, 6, 7, 8, 9],
+    [1, 2, 3, 4, 5, 6, 7, 8, 2n ** 70n],
+    null,
+    'not an array'
+  ]
+  const schemas = [
+    { type: 'array', items: { type: 'string' } },
+    { type: 'array', items: { type: 'number' } },
+    { type: 'array', items: { type: 'string', format: 'email' } },
+    { type: 'array', items: { type: 'string', format: 'date-time' } },
+    { type: 'array', items: { type: 'string', nullable: true } },
+    { type: 'array', items: { type: 'number', nullable: true } },
+    { type: 'array', items: { type: ['string', 'null'] } },
+    { type: 'array', items: { type: 'integer' } },
+    { type: 'object', properties: { list: { type: 'array', items: { type: 'string' } }, values: { type: 'array', nullable: true, items: { type: 'number' } } } }
+  ]
+  t.plan(schemas.length * arrays.length + 3)
+  for (const schema of schemas) {
+    const nat = build(schema, { objectMechanism: 'native', forceProjection: true })
+    const def = build(schema)
+    for (const array of arrays) {
+      const input = schema.type === 'object' ? { list: array, values: array } : array
+      t.assert.deepStrictEqual(run(nat, input), run(def, input), JSON.stringify(schema) + ' ' + String(array))
+    }
+  }
+
+  // the input is read once and is never changed
+  const numbers = build(schemas[1], { objectMechanism: 'native', forceProjection: true })
+  reads = 0
+  numbers(withGetter)
+  t.assert.equal(reads, 1)
+  const mixed = [1, '2', null, 4, 5, 6, 7, 8, true]
+  numbers(mixed)
+  t.assert.deepStrictEqual(mixed, [1, '2', null, 4, 5, 6, 7, 8, true])
+  const first = ['1', 2, null, 4, 5, 6, 7, 8, 9]
+  numbers(first)
+  t.assert.deepStrictEqual(first, ['1', 2, null, 4, 5, 6, 7, 8, 9])
+})
+
 test('native mechanism: a toJSON added to Array.prototype or Object.prototype does not change the output', (t) => {
   const schemas = [
     [{ type: 'array', items: { type: 'number' } }, [1, 2.5, 3]],
