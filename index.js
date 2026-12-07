@@ -901,6 +901,27 @@ function buildStringValue (schema, input, prefix) {
   `
 }
 
+// The serializer of a property value as one expression, or null.
+function buildPropertyValueExpression (valueCode, input) {
+  if (valueCode === buildPlainStringSerializer(input)) {
+    return `(typeof ${input} === 'string' ? asString(${input}) : ${input} == null ? JSON_STR_EMPTY_STRING : ${input} instanceof Date ? asDateTime(${input}) : ${input} instanceof RegExp ? asString(${input}.source) : asString(${input}.toString()))`
+  }
+  if (valueCode.startsWith('json += ') && !valueCode.includes('\n')) {
+    return valueCode.slice(8)
+  }
+  return null
+}
+
+// Appends key and value in one statement when the value is one expression:
+// JavaScriptCore then builds a single rope.
+function buildPropertyAppend (keyPrefix, valueCode, input) {
+  const expression = buildPropertyValueExpression(valueCode, input)
+  return expression === null
+    ? `json += ${keyPrefix}
+        ${valueCode}`
+    : `json = json + ${keyPrefix} + ${expression}`
+}
+
 function buildInnerObject (context, location, objVar, isReturnForm) {
   const schema = location.schema
 
@@ -959,8 +980,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
         : `
       const ${value} = ${objVar}[${sanitizedKey}]
       if (${value} !== undefined) {
-        json += ${JSON.stringify(keyPrefix)}
-        ${buildValue(context, resolvedLocation, `${value}`)}
+        ${buildPropertyAppend(JSON.stringify(keyPrefix), buildValue(context, resolvedLocation, value), value)}
       }`
 
       if (defaultValue !== undefined) {
@@ -1006,9 +1026,14 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const prefixExpr = (text) => needsRuntimeComma
         ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
         : JSON.stringify('{' + text)
-      const addProperty = needsRuntimeComma
-        ? `json += addComma_${localUid} ? ${JSON.stringify(',' + keyColon)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + keyColon)})`
-        : `json += ${JSON.stringify('{' + keyColon)}`
+      // buildValue() may rewrite the schema: only run it when needed.
+      const addProperty = () => {
+        const valueCode = buildValue(context, propertyLocation, value)
+        return needsRuntimeComma
+          ? `json += addComma_${localUid} ? ${JSON.stringify(',' + keyColon)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + keyColon)})
+            ${valueCode}`
+          : buildPropertyAppend(JSON.stringify('{' + keyColon), valueCode, value)
+      }
 
       code += isPlainStringSchema(propertyLocation.schema)
         ? `
@@ -1019,8 +1044,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
         : `
           const ${value} = ${objVar}[${sanitizedKey}]
           if (${value} !== undefined) {
-            ${addProperty}
-            ${buildValue(context, propertyLocation, `${value}`)}
+            ${addProperty()}
           }`
 
       if (defaultValue !== undefined) {
@@ -1645,6 +1669,24 @@ function buildMultiTypeSerializer (context, location, input) {
   return code
 }
 
+function buildPlainStringSerializer (input) {
+  return `
+        if (typeof ${input} !== 'string') {
+          if (${input} == null) {
+            json += JSON_STR_EMPTY_STRING
+          } else if (${input} instanceof Date) {
+            json += asDateTime(${input})
+          } else if (${input} instanceof RegExp) {
+            json += asString(${input}.source)
+          } else {
+            json += asString(${input}.toString())
+          }
+        } else {
+          json += asString(${input})
+        }
+        `
+}
+
 function buildSingleTypeSerializer (context, location, input) {
   const schema = location.schema
 
@@ -1661,21 +1703,7 @@ function buildSingleTypeSerializer (context, location, input) {
       } else if (schema.format === 'unsafe') {
         return `json += asUnsafeString(${input})`
       } else {
-        return `
-        if (typeof ${input} !== 'string') {
-          if (${input} == null) {
-            json += JSON_STR_EMPTY_STRING
-          } else if (${input} instanceof Date) {
-            json += asDateTime(${input})
-          } else if (${input} instanceof RegExp) {
-            json += asString(${input}.source)
-          } else {
-            json += asString(${input}.toString())
-          }
-        } else {
-          json += asString(${input})
-        }
-        `
+        return buildPlainStringSerializer(input)
       }
     }
     case 'integer':
