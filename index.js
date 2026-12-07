@@ -79,6 +79,7 @@ const objectSchemaKeywords = [
 const serializerFns = `
 const {
   asString,
+  asStringBody,
   asNumber,
   asBoolean,
   asDateTime,
@@ -789,16 +790,47 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
   // which serializes any boolean schema with `JSON.stringify(value)` and lets
   // the property through.
   if (additionalPropertiesSchema !== undefined && additionalPropertiesSchema !== false) {
+    // The key is a string like any other: its quotes are written with the
+    // comma before it and with the colon after it (see STRING_WRITER).
+    const { quote, write, close } = STRING_WRITER
+    const addCommaAndKey = `
+        ${addComma.replace('JSON_STR_COMMA', JSON.stringify(',' + quote)).replace('JSON_STR_BEGIN_OBJECT', JSON.stringify('{' + quote))}
+        json += ${write}(key)`
+    const colon = quote + ':'
+
     if (additionalPropertiesSchema === true) {
+      // Strings, numbers and booleans are written directly, with the same
+      // output as JSON.stringify(); every other value still goes through it.
       code += `
-        ${addComma}
-        json += asString(key) + JSON_STR_COLONS + JSON.stringify(value)
+        ${addCommaAndKey}
+        if (typeof value === 'string') {
+          json += ${JSON.stringify(colon + quote)}
+          json += ${write}(value)
+          ${close}
+        } else if (typeof value === 'number') {
+          json += ${JSON.stringify(colon)}
+          json += value - value === 0 ? '' + value : JSON_STR_NULL
+        } else if (typeof value === 'boolean') {
+          json += value ? ${JSON.stringify(colon + 'true')} : ${JSON.stringify(colon + 'false')}
+        } else {
+          json += ${JSON.stringify(colon)}
+          json += JSON.stringify(value)
+        }
       `
     } else {
       const propertyLocation = location.getPropertyLocation('additionalProperties')
-      code += `
-        ${addComma}
-        json += asString(key) + JSON_STR_COLONS
+      let resolvedLocation = propertyLocation
+      if (propertyLocation.schema.$ref) {
+        resolvedLocation = resolveRef(context, propertyLocation)
+      }
+      code += isPlainStringSchema(resolvedLocation.schema)
+        ? `
+        ${addCommaAndKey}
+        ${buildStringValue(resolvedLocation.schema, 'value', (text) => JSON.stringify(colon + text))}
+      `
+        : `
+        ${addCommaAndKey}
+        json += ${JSON.stringify(colon)}
         ${buildValue(context, propertyLocation, 'value')}
       `
     }
@@ -808,6 +840,65 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
     }
   `
   return code
+}
+
+// How a string value is written.
+// Where the serializer escapes strings with its own loop (before V8 13.8), a
+// string is written without building a quoted copy of it first: the opening
+// quote is part of the fixed text before the value, the string is appended as
+// it is when it has nothing to escape, and the closing quote follows.
+// Where the native JSON.stringify escapes strings (V8 13.8+), the value comes
+// already quoted, so the quote is empty and there is nothing to close.
+// Array lookup rather than a condition, as in lib/serializer.js, so that the
+// same code is generated, and covered, on every runtime.
+const STRING_WRITER = [
+  { quote: '"', write: 'asStringBody', close: "json += '\"'" },
+  { quote: '', write: 'asString', close: '' }
+][Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY)]
+
+const STRING_DATE_FORMATS = { 'date-time': 'asDateTime', date: 'asDate', time: 'asTime' }
+
+// A schema that only says "string": a plain string, a nullable one or one with
+// a date format. Anything that changes how the value is chosen or written
+// keeps going through buildValue().
+function isPlainStringSchema (schema) {
+  return typeof schema === 'object' && schema !== null && schema.type === 'string' &&
+    schema.format !== 'unsafe' && schema.const === undefined &&
+    schema.allOf === undefined && schema.anyOf === undefined && schema.oneOf === undefined && schema.if === undefined
+}
+
+// Writes the value of a plain string schema together with the fixed text that
+// comes before it (the comma or the opening brace, the key, the colon).
+// `prefix(text)` returns the expression of that fixed text followed by `text`.
+// The output is the same as writing the prefix and then calling buildValue().
+function buildStringValue (schema, input, prefix) {
+  const dateSerializer = STRING_DATE_FORMATS[schema.format]
+  const nullBranch = schema.nullable === true
+    ? `else if (${input} === null) {
+          json += ${prefix('null')}
+        } `
+    : ''
+  const otherValues = dateSerializer !== undefined
+    ? `json += ${dateSerializer}(${input})`
+    : `if (${input} === null) {
+            json += JSON_STR_EMPTY_STRING
+          } else if (${input} instanceof Date) {
+            json += asDateTime(${input})
+          } else if (${input} instanceof RegExp) {
+            json += asString(${input}.source)
+          } else {
+            json += asString(${input}.toString())
+          }`
+  return `
+        if (typeof ${input} === 'string') {
+          json += ${prefix(STRING_WRITER.quote)}
+          json += ${STRING_WRITER.write}(${input})
+          ${STRING_WRITER.close}
+        } ${nullBranch}else {
+          json += ${prefix('')}
+          ${otherValues}
+        }
+  `
 }
 
 function buildInnerObject (context, location, objVar, isReturnForm) {
@@ -859,7 +950,13 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const isRequired = requiredProperties.includes(key)
       const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
 
-      code += `
+      code += isPlainStringSchema(resolvedLocation.schema)
+        ? `
+      const ${value} = ${objVar}[${sanitizedKey}]
+      if (${value} !== undefined) {
+        ${buildStringValue(resolvedLocation.schema, value, (text) => JSON.stringify(keyPrefix + text))}
+      }`
+        : `
       const ${value} = ${objVar}[${sanitizedKey}]
       if (${value} !== undefined) {
         json += ${JSON.stringify(keyPrefix)}
@@ -906,11 +1003,20 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const defaultValue = propertyLocation.schema.default
       const isRequired = requiredProperties.includes(key) // Should be false here but good to keep
       const keyColon = sanitizedKey + ':'
+      const prefixExpr = (text) => needsRuntimeComma
+        ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
+        : JSON.stringify('{' + text)
       const addProperty = needsRuntimeComma
         ? `json += addComma_${localUid} ? ${JSON.stringify(',' + keyColon)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + keyColon)})`
         : `json += ${JSON.stringify('{' + keyColon)}`
 
-      code += `
+      code += isPlainStringSchema(propertyLocation.schema)
+        ? `
+          const ${value} = ${objVar}[${sanitizedKey}]
+          if (${value} !== undefined) {
+            ${buildStringValue(propertyLocation.schema, value, (text) => prefixExpr(keyColon + text))}
+          }`
+        : `
           const ${value} = ${objVar}[${sanitizedKey}]
           if (${value} !== undefined) {
             ${addProperty}
