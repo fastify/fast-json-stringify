@@ -1564,6 +1564,13 @@ function generateFuncName (context) {
   return 'anonymous' + context.functionsCounter++
 }
 
+// number and boolean branches of a multi-type schema: the common value is
+// written without calling the helper (faster on JavaScriptCore).
+const MULTI_TYPE_SCALARS = {
+  number: (input) => `json += Number.isFinite(${input}) ? '' + ${input} : asNumber(${input})`,
+  boolean: (input) => `json += ${input} === true ? 'true' : 'false'`
+}
+
 function buildMultiTypeSerializer (context, location, input) {
   const schema = location.schema
   const types = [...schema.type].sort(t1 => t1 === 'null' ? -1 : 1)
@@ -1631,7 +1638,7 @@ function buildMultiTypeSerializer (context, location, input) {
       default: {
         code += `
           ${statement}(typeof ${input} === "${type}" || ${input} == null) {
-            ${nestedResult}
+            ${MULTI_TYPE_SCALARS[type](input)}
           }
         `
         break
