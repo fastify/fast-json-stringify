@@ -1645,6 +1645,20 @@ function buildMultiTypeSerializer (context, location, input) {
   return code
 }
 
+// Untyped value: numbers, booleans, null and short strings are written
+// directly, with the output of JSON.stringify; the rest goes through it.
+function buildUntypedValue (input) {
+  return `(
+    typeof ${input} === 'string'
+      ? (${input}.length < 8 ? asString(${input}) : JSON.stringify(${input}))
+      : typeof ${input} === 'number'
+        ? (Number.isFinite(${input}) ? '' + ${input} : JSON_STR_NULL)
+        : typeof ${input} === 'boolean'
+          ? (${input} ? 'true' : 'false')
+          : ${input} === null ? JSON_STR_NULL : JSON.stringify(${input})
+  )`
+}
+
 function buildSingleTypeSerializer (context, location, input) {
   const schema = location.schema
 
@@ -1691,7 +1705,7 @@ function buildSingleTypeSerializer (context, location, input) {
       return buildArray(context, location, input)
     }
     case undefined:
-      return `json += JSON.stringify(${input})`
+      return `json += ${buildUntypedValue(input)}`
     default:
       throw new Error(`${schema.type} unsupported`)
   }
@@ -2015,7 +2029,7 @@ function buildValue (context, location, input) {
   let schema = location.schema
 
   if (typeof schema === 'boolean') {
-    return `json += JSON.stringify(${input})`
+    return `json += ${buildUntypedValue(input)}`
   }
 
   if (schema.$ref) {
