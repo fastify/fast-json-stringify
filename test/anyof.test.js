@@ -975,3 +975,67 @@ test('property named $id inside anyOf compiles and serializes correctly (#918)',
   t.assert.equal(stringify({ $id: 'x' }), '{"$id":"x"}')
   t.assert.equal(stringify(42), '42')
 })
+
+test('anyOf/oneOf type tests select the same branch as the Ajv validators', (t) => {
+  const types = ['string', 'number', 'integer', 'boolean', 'null', 'array', 'object']
+  const values = [
+    'string', '', '1', 0, -0, 1, 1.5, -1, 2 ** 53, NaN, Infinity, -Infinity,
+    true, false, null, undefined, 10n,
+    [], [1], ['a'], {}, { a: 1 }, Object.create(null),
+    new Date(0), { toJSON: () => 'json' }, { toJSON: () => 1 }, { toJSON: 'not a function' },
+    () => {}, Symbol('symbol')
+  ]
+
+  // Any keyword besides `type` and `nullable` keeps the validator call behind the type test.
+  const validated = (type) => ({ type, description: 'validated' })
+  const pairs = types.flatMap((first) => types.filter((second) => second !== first).map((second) => [first, second]))
+
+  const schemas = [
+    ...types.map((type) => ({ anyOf: [{ type }] })),
+    ...types.map((type) => ({ anyOf: [{ type, nullable: true }] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [{ type: [first, second] }] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [{ type: first }, { type: second }] })),
+    ...pairs.map(([first, second]) => ({ oneOf: [{ type: first }, { type: second }] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [validated(first), validated(second)] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [validated(first), { type: second }] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [{ ...validated(first), nullable: true }, validated(second)] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [validated([first, second]), validated('null')] })),
+    // every branch accepts the same types: no type test
+    ...types.map((type) => ({ anyOf: [validated(type), { type, title: 'second' }] }))
+  ]
+
+  const run = (stringify, value) => {
+    try {
+      return stringify(value)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      return `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+  }
+
+  let compared = 0
+  for (const schema of schemas) {
+    const typed = build(schema)
+    // Custom Ajv options turn the type tests off: every branch calls its validator.
+    const validators = build(schema, { ajv: {} })
+    const inProperty = { type: 'object', properties: { value: schema } }
+    const typedInProperty = build(inProperty)
+    const validatorsInProperty = build(inProperty, { ajv: {} })
+
+    for (const value of values) {
+      const expected = run(validators, value)
+      const actual = run(typed, value)
+      if (actual !== expected) {
+        t.assert.equal(actual, expected, `${JSON.stringify(schema)} with ${String(value)}`)
+      }
+      const expectedInProperty = run(validatorsInProperty, { value })
+      const actualInProperty = run(typedInProperty, { value })
+      if (actualInProperty !== expectedInProperty) {
+        t.assert.equal(actualInProperty, expectedInProperty, `${JSON.stringify(inProperty)} with ${String(value)}`)
+      }
+      compared += 2
+    }
+  }
+
+  t.assert.equal(compared, schemas.length * values.length * 2)
+})
