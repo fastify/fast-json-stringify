@@ -434,22 +434,41 @@ const AJV_TYPE_TESTS = {
 
 const TYPE_ONLY_KEYWORDS = new Set(['type', 'nullable'])
 
-// Tests the type of an anyOf/oneOf branch before calling its validator: a
-// failed validation allocates an error. A branch with only `type` needs no
-// validator call. Only with the default Ajv options.
-function buildTypedBranchValidation (context, location, input) {
-  const schema = location.schema
+// The types an anyOf/oneOf branch accepts, or null when they cannot be told
+// from the branch itself. Only with the default Ajv options.
+function getBranchTypes (context, schema) {
   if (context.options.ajv !== undefined || schema.type === undefined || schema.$ref !== undefined) {
-    return buildBranchValidation(context, location, input)
+    return null
   }
 
   const types = new Set([].concat(schema.type))
-  if (types.has('string') && !types.has('object')) types.add('toJSON')
   if (schema.nullable === true) types.add('null')
+  return types
+}
 
-  const typeOnly = Object.keys(schema).every((keyword) => TYPE_ONLY_KEYWORDS.has(keyword))
-  // the validator reads toJSON itself
-  if (!typeOnly && types.delete('toJSON')) types.add('object')
+// True when every branch accepts the same types: a type test cannot exclude a
+// branch then, it would only be paid on top of the validator call.
+function haveSameBranchTypes (branchesTypes) {
+  const first = branchesTypes[0]
+  return first !== null && branchesTypes.every((types) =>
+    types !== null && types.size === first.size && Array.from(types).every((type) => first.has(type))
+  )
+}
+
+// Tests the type of an anyOf/oneOf branch before calling its validator: a
+// failed validation allocates an error. A branch with only `type` needs no
+// validator call.
+function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
+  const schema = location.schema
+  const typeOnly = branchTypes !== null && Object.keys(schema).every((keyword) => TYPE_ONLY_KEYWORDS.has(keyword))
+  if (branchTypes === null || (sameTypes && !typeOnly)) {
+    return buildBranchValidation(context, location, input)
+  }
+
+  const types = new Set(branchTypes)
+  // fjs_type: an object with toJSON passes for a string. The validator reads
+  // toJSON itself, so before a validator call the test only lets objects in.
+  if (types.has('string') && !types.has('object')) types.add(typeOnly ? 'toJSON' : 'object')
 
   const schemaRef = getValidatorSchemaRef(context, location)
   context.validatorSchemaRefs.add(schemaRef)
@@ -1923,6 +1942,9 @@ function buildOneOf (context, location, input) {
 
   let code = ''
 
+  const branchesTypes = oneOfs.map((option) => getBranchTypes(context, option))
+  const sameTypes = haveSameBranchTypes(branchesTypes)
+
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
     const optionLocation = oneOfsLocation.getPropertyLocation(index)
     const optionSchema = optionLocation.schema
@@ -1973,7 +1995,7 @@ function buildOneOf (context, location, input) {
     }
 
     code += `
-      ${index === 0 ? 'if' : 'else if'}(${buildTypedBranchValidation(context, optionLocation, input)}) {
+      ${index === 0 ? 'if' : 'else if'}(${buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes)}) {
         ${nestedResult}
       }
     `
