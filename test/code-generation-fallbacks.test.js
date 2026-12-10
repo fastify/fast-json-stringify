@@ -12,7 +12,9 @@ function loadBuildWithLocation (Location) {
   delete require.cache[buildPath]
 
   try {
-    return require(buildPath)
+    const build = require(buildPath)
+    // These tests exercise the code generation of the default mechanism.
+    return (schema, options) => build(schema, { ...options, objectMechanism: 'default' })
   } finally {
     require.cache[locationPath].exports = OriginalLocation
     delete require.cache[buildPath]
