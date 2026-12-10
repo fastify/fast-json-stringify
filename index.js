@@ -941,20 +941,32 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
   const propertiesLocation = location.getPropertyLocation('properties')
   const requiredProperties = schema.required || []
+  // Asked twice per comparison of the sort below and again for every
+  // property: `required` is scanned once per property and the answer kept.
+  const requiredByKey = new Map()
+  const isRequiredProperty = (key) => {
+    let required = requiredByKey.get(key)
+    if (required === undefined) {
+      required = requiredProperties.includes(key)
+      requiredByKey.set(key, required)
+    }
+    return required
+  }
 
   // Should serialize required properties first
   const propertiesKeys = Object.keys(schema.properties || {}).sort(
     (key1, key2) => {
-      const required1 = requiredProperties.includes(key1)
-      const required2 = requiredProperties.includes(key2)
+      const required1 = isRequiredProperty(key1)
+      const required2 = isRequiredProperty(key2)
       return required1 === required2 ? 0 : required1 ? -1 : 1
     }
   )
+  const propertiesKeysSet = new Set(propertiesKeys)
 
   let code = ''
 
   for (const key of requiredProperties) {
-    if (!propertiesKeys.includes(key)) {
+    if (!propertiesKeysSet.has(key)) {
       const sanitizedKey = JSON.stringify(key)
       code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
     }
@@ -966,7 +978,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
   // propertiesKeys is sorted required-first; the guard checks [0] is required because
   // otherwise additionalProperties/patternProperties would emit a stray `{ ,"k":v }`.
-  if (propertiesKeys.length > 0 && requiredProperties.includes(propertiesKeys[0])) {
+  if (propertiesKeys.length > 0 && isRequiredProperty(propertiesKeys[0])) {
     // The first property is required, so it always emits (or throws): fold the
     // object-open brace into its key prefix. Subsequent properties fold the
     // comma into their key prefix the same way, cutting one append per property.
@@ -982,7 +994,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const sanitizedKey = JSON.stringify(key)
       const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
       const defaultValue = resolvedLocation.schema.default
-      const isRequired = requiredProperties.includes(key)
+      const isRequired = isRequiredProperty(key)
       const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
 
       code += isPlainStringSchema(resolvedLocation.schema)
@@ -1036,7 +1048,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const sanitizedKey = JSON.stringify(key)
       const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
       const defaultValue = propertyLocation.schema.default
-      const isRequired = requiredProperties.includes(key) // Should be false here but good to keep
+      const isRequired = isRequiredProperty(key) // Should be false here but good to keep
       const keyColon = sanitizedKey + ':'
       const prefixExpr = (text) => needsRuntimeComma
         ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
