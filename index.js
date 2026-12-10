@@ -38,7 +38,7 @@ const NAMED_FRAGMENT_REF = /^#[a-z_][-\w._]*$/i
 // so Node 20 waits for 128. Measured on Node 20, 22, 24 and 26 (arm64) with
 // 8, 40 and 120 char strings, with and without characters to escape.
 //
-// Booleans never win and keep the loop. The array lookup instead of a
+// Booleans never win there and keep the loop. The array lookup instead of a
 // ternary keeps both branches covered on every Node.
 // TODO: drop the Node 20 tier (and this version check) once Node 20 is no
 // longer supported.
@@ -50,8 +50,43 @@ const nodeMajor = Number.parseInt(process.versions.node, 10)
 const PROJECTION_TIER = Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY) + Number(nodeMajor >= 22)
 const PRIMITIVE_FAST_PATH_MIN_LENGTH = [{ integer: 3e5, number: 3e5, string: 128 }, { integer: 512, number: 128, string: 8 }][+(nodeMajor >= 22)]
 const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
-const INTEGER_ARRAY_FAST_PATH = { condition: 'Number.isInteger(v)', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer }
-const NUMBER_ARRAY_FAST_PATH = { condition: 'typeof v === \'number\' && v === v', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.number }
+// Short arrays (V8 >= 13.8): booleans from 16 items and integers under 2^20
+// are copied and handed to JSON.stringify by a function of their own. An array
+// function that keeps missing only tries one call in 64.
+const NO_SHORT_ARRAY_FAST_PATH = { enabled: 0, minLength: 0, range: '', condition: '', store: '', copy: '', template: '' }
+const SHORT_ARRAY_FAST_PATH_MIN_LENGTH = 16
+const INTEGER_ARRAY_FAST_PATH = {
+  condition: 'Number.isInteger(v)',
+  minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer,
+  long: [1, 1, 2][PROJECTION_TIER],
+  short: [NO_SHORT_ARRAY_FAST_PATH, NO_SHORT_ARRAY_FAST_PATH, {
+    enabled: 1,
+    minLength: SHORT_ARRAY_FAST_PATH_MIN_LENGTH,
+    range: `arrayLength < ${PRIMITIVE_FAST_PATH_MIN_LENGTH.integer}`,
+    condition: 'typeof v === \'number\' && (v | 0) === v && v < 1048576 && v > -1048576',
+    store: 'v | 0',
+    copy: 'TEMPLATE.slice(0, arrayLength)',
+    template: 'integer'
+  }][PROJECTION_TIER]
+}
+const NUMBER_ARRAY_FAST_PATH = { condition: 'typeof v === \'number\' && v === v', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.number, long: 1, short: NO_SHORT_ARRAY_FAST_PATH }
+// Booleans win at every length from 16, on V8 >= 13.8 only.
+// Past the template the copy is holey: only made when no prototype has an
+// indexed property.
+const BOOLEAN_ARRAY_FAST_PATH = [null, null, {
+  condition: '',
+  minLength: 0,
+  long: 0,
+  short: {
+    enabled: 1,
+    minLength: SHORT_ARRAY_FAST_PATH_MIN_LENGTH,
+    range: `arrayLength <= 0xffffffff && (arrayLength <= ${Serializer.COPY_TEMPLATE_LENGTH} || (Array.prototype.length === 0 && Object.getPrototypeOf(Array.prototype) === Object.prototype && !(Object.getOwnPropertyNames(Object.prototype)[0] >= 0)))`,
+    condition: 'typeof v === \'boolean\'',
+    store: 'v',
+    copy: `arrayLength <= ${Serializer.COPY_TEMPLATE_LENGTH} ? TEMPLATE.slice(0, arrayLength) : new Array(arrayLength)`,
+    template: 'boolean'
+  }
+}][PROJECTION_TIER]
 
 const singleSchemaKeywords = [
   'additionalItems',
@@ -1190,8 +1225,9 @@ function buildObject (context, location, input) {
 // byte-identical to the generated per-item serializer for primitive item
 // schemas, plus the minimum array length at which copying beats the existing
 // loop. Returns null when the item schema uses any keyword that changes
-// serialization dispatch, or when the kind never wins (boolean: 'true'/'false'
-// concat is already cheap; the copy loses 25-44% at every size on Node 24).
+// serialization dispatch, or when the kind never wins (boolean before V8 13.8:
+// 'true'/'false' concat is already cheap; the copy loses 25-44% at every size
+// on Node 24).
 function getPrimitiveArrayFastPathCondition (itemsSchema) {
   if (
     Array.isArray(itemsSchema) ||
@@ -1218,6 +1254,8 @@ function getPrimitiveArrayFastPathCondition (itemsSchema) {
       // Small-int ToString is cached, so the loop stays cheap for longer;
       // the cutoff is in INTEGER_ARRAY_FAST_PATH.
       return INTEGER_ARRAY_FAST_PATH
+    case 'boolean':
+      return BOOLEAN_ARRAY_FAST_PATH
     default:
       return null
   }
@@ -1320,10 +1358,69 @@ function buildArray (context, location, input) {
       const fastPath = getPrimitiveArrayFastPathCondition(itemsSchema)
       if (fastPath) {
         const valueCode = buildValue(context, itemsLocation, 'v')
-        functionCode += `
-        // Copying small arrays costs more than the existing loop.
-        if (typeof arrayLength === 'number' && arrayLength >= ${fastPath.minLength} && Number.isInteger(arrayLength) && arrayLength <= 0xffffffff) {
-          const copy = new Array(arrayLength)
+        const short = fastPath.short
+        const template = `fjsCopyTemplate_${functionName}`
+        const calls = `fjsShortCalls_${functionName}`
+        const misses = `fjsShortMisses_${functionName}`
+        // A function of its own, so the array function stays small enough to inline.
+        const shortFunctionCode = `
+        const ${template} = serializer.copyTemplates.${short.template}
+        let ${calls} = 0
+        let ${misses} = 0
+        function ${functionName}_short (obj, arrayLength) {
+          let json
+          const v = obj[0]
+          if (${short.condition} && ${template}.constructor === Array && Array[Symbol.species] === Array) {
+            const copy = ${short.copy.replaceAll('TEMPLATE', template)}
+            if (Array.prototype.toJSON !== undefined) Object.setPrototypeOf(copy, null)
+            copy[0] = ${short.store}
+            for (let i = 1; i < arrayLength; i++) {
+              const v = obj[i]
+              if (!(${short.condition})) {
+                ${misses}++
+                if (i < 8) {
+                  json = JSON_STR_BEGIN_ARRAY
+                  for (let j = 0; j < i; j++) {
+                    const v = copy[j]
+                    ${valueCode}
+                    json += JSON_STR_COMMA
+                  }
+                } else {
+                  copy.length = i
+                  json = JSON.stringify(copy).slice(0, -1) + JSON_STR_COMMA
+                }
+                ${valueCode}
+                for (i++; i < arrayLength; i++) {
+                  json += JSON_STR_COMMA
+                  const v = obj[i]
+                  ${valueCode}
+                }
+                return json + JSON_STR_END_ARRAY
+              }
+              copy[i] = ${short.store}
+            }
+            return JSON.stringify(copy)
+          }
+          // The first item is already read: finish with the plain loop, no copy made.
+          ${misses}++
+          json = JSON_STR_BEGIN_ARRAY
+          ${valueCode}
+          for (let i = 1; i < arrayLength; i++) {
+            json += JSON_STR_COMMA
+            const v = obj[i]
+            ${valueCode}
+          }
+          return json + JSON_STR_END_ARRAY
+        }
+        `
+        const shortCode = `
+        if (typeof arrayLength === 'number' && arrayLength >= ${short.minLength} && Number.isInteger(arrayLength) && ${misses} * 64 <= ++${calls} && ${short.range}) {
+          return ${functionName}_short(obj, arrayLength)
+        }
+        `
+        functionCode = ['', shortFunctionCode][short.enabled] + functionCode + ['', shortCode][short.enabled]
+        const longCondition = `typeof arrayLength === 'number' && arrayLength >= ${fastPath.minLength} && Number.isInteger(arrayLength) && arrayLength <= 0xffffffff`
+        const longBody = `const copy = new Array(arrayLength)
           // V8's side-effect-free JSON.stringify fast path (V8 >= 13.8) requires
           // the standard Array.prototype; a null prototype halves its throughput.
           // Only detach the prototype when a toJSON hook would otherwise be called.
@@ -1346,9 +1443,23 @@ function buildArray (context, location, input) {
             }
             copy[i] = v
           }
-          return JSON.stringify(copy)
+          return JSON.stringify(copy)`
+        // long: 0 none, 1 inside the array function, 2 a function of its own
+        functionCode = ['', '', `
+        function ${functionName}_long (obj, arrayLength) {
+          let json
+          ${longBody}
         }
-      `
+        `][fastPath.long] + functionCode + ['', `
+        // Copying small arrays costs more than the existing loop.
+        if (${longCondition}) {
+          ${longBody}
+        }
+      `, `
+        if (${longCondition}) {
+          return ${functionName}_long(obj, arrayLength)
+        }
+      `][fastPath.long]
       }
     }
 
