@@ -901,6 +901,61 @@ function buildStringValue (schema, input, prefix) {
   `
 }
 
+// The serializer of a property value as one expression, or null.
+function buildPropertyValueExpression (value, input) {
+  const expression = buildNonNullValueExpression(value.code, input)
+  return expression !== null && value.nullable
+    ? `(${input} == null ? JSON_STR_NULL : ${expression})`
+    : expression
+}
+
+function buildNonNullValueExpression (valueCode, input) {
+  if (valueCode === buildPlainStringSerializer(input)) {
+    return `(typeof ${input} === 'string' ? asString(${input}) : ${input} == null ? JSON_STR_EMPTY_STRING : ${input} instanceof Date ? asDateTime(${input}) : ${input} instanceof RegExp ? asString(${input}.source) : asString(${input}.toString()))`
+  }
+  if (valueCode.startsWith('json += ') && !valueCode.includes('\n')) {
+    return valueCode.slice(8)
+  }
+  return null
+}
+
+// Appends key and value in one statement when the value is one expression:
+// JavaScriptCore then builds a single rope.
+function buildPropertyAppend (keyPrefix, value, input) {
+  const expression = buildPropertyValueExpression(value, input)
+  if (expression === null) {
+    return `json += ${keyPrefix}
+        ${buildValueStatements(value, input)}`
+  }
+  // the literal of a `const`: key and value are one literal
+  if (expression.startsWith('"')) {
+    return `json += ${JSON.stringify(JSON.parse(keyPrefix) + JSON.parse(expression))}`
+  }
+  return `json = json + ${keyPrefix} + ${expression}`
+}
+
+// The same when the key prefix starts with `{` or `,` depending on a flag: one
+// statement per prefix, each with a literal.
+function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
+  const commaPrefix = JSON.stringify(',' + keyColon)
+  const openPrefix = JSON.stringify('{' + keyColon)
+  const expression = buildPropertyValueExpression(value, input)
+  if (expression === null) {
+    return `json += ${commaFlag} ? ${commaPrefix} : ((${commaFlag} = true), ${openPrefix})
+            ${buildValueStatements(value, input)}`
+  }
+  if (expression.startsWith('"')) {
+    const literal = keyColon + JSON.parse(expression)
+    return `json += ${commaFlag} ? ${JSON.stringify(',' + literal)} : ((${commaFlag} = true), ${JSON.stringify('{' + literal)})`
+  }
+  return `if (${commaFlag}) {
+              json = json + ${commaPrefix} + ${expression}
+            } else {
+              ${commaFlag} = true
+              json = json + ${openPrefix} + ${expression}
+            }`
+}
+
 function buildInnerObject (context, location, objVar, isReturnForm) {
   const schema = location.schema
 
@@ -959,8 +1014,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
         : `
       const ${value} = ${objVar}[${sanitizedKey}]
       if (${value} !== undefined) {
-        json += ${JSON.stringify(keyPrefix)}
-        ${buildValue(context, resolvedLocation, `${value}`)}
+        ${buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolvedLocation, value), value)}
       }`
 
       if (defaultValue !== undefined) {
@@ -1006,9 +1060,13 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const prefixExpr = (text) => needsRuntimeComma
         ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
         : JSON.stringify('{' + text)
-      const addProperty = needsRuntimeComma
-        ? `json += addComma_${localUid} ? ${JSON.stringify(',' + keyColon)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + keyColon)})`
-        : `json += ${JSON.stringify('{' + keyColon)}`
+      // buildNonNullValue() may rewrite the schema: only run it when needed.
+      const addProperty = () => {
+        const propertyValue = buildNonNullValue(context, propertyLocation, value)
+        return needsRuntimeComma
+          ? buildOptionalPropertyAppend(`addComma_${localUid}`, keyColon, propertyValue, value)
+          : buildPropertyAppend(JSON.stringify('{' + keyColon), propertyValue, value)
+      }
 
       code += isPlainStringSchema(propertyLocation.schema)
         ? `
@@ -1019,23 +1077,22 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
         : `
           const ${value} = ${objVar}[${sanitizedKey}]
           if (${value} !== undefined) {
-            ${addProperty}
-            ${buildValue(context, propertyLocation, `${value}`)}
+            ${addProperty()}
           }`
 
       if (defaultValue !== undefined) {
-        const defaultValueLiteral = JSON.stringify(sanitizedKey + ':' + JSON.stringify(defaultValue))
+        const defaultProperty = sanitizedKey + ':' + JSON.stringify(defaultValue)
         if (needsRuntimeComma) {
+          // The default is a literal, so the comma or the brace is folded into it
           code += ` else {
-            ${addComma}
-            json += ${defaultValueLiteral}
+            json += addComma_${localUid} ? ${JSON.stringify(',' + defaultProperty)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + defaultProperty)})
           }
           `
         } else {
           // Single optional property with default: `{` is folded into the
           // default literal so the absent branch still opens the object.
           code += ` else {
-            json += ${JSON.stringify('{' + sanitizedKey + ':' + JSON.stringify(defaultValue))}
+            json += ${JSON.stringify('{' + defaultProperty)}
           }
           `
         }
@@ -1645,6 +1702,24 @@ function buildMultiTypeSerializer (context, location, input) {
   return code
 }
 
+function buildPlainStringSerializer (input) {
+  return `
+        if (typeof ${input} !== 'string') {
+          if (${input} == null) {
+            json += JSON_STR_EMPTY_STRING
+          } else if (${input} instanceof Date) {
+            json += asDateTime(${input})
+          } else if (${input} instanceof RegExp) {
+            json += asString(${input}.source)
+          } else {
+            json += asString(${input}.toString())
+          }
+        } else {
+          json += asString(${input})
+        }
+        `
+}
+
 function buildSingleTypeSerializer (context, location, input) {
   const schema = location.schema
 
@@ -1661,21 +1736,7 @@ function buildSingleTypeSerializer (context, location, input) {
       } else if (schema.format === 'unsafe') {
         return `json += asUnsafeString(${input})`
       } else {
-        return `
-        if (typeof ${input} !== 'string') {
-          if (${input} == null) {
-            json += JSON_STR_EMPTY_STRING
-          } else if (${input} instanceof Date) {
-            json += asDateTime(${input})
-          } else if (${input} instanceof RegExp) {
-            json += asString(${input}.source)
-          } else {
-            json += asString(${input}.toString())
-          }
-        } else {
-          json += asString(${input})
-        }
-        `
+        return buildPlainStringSerializer(input)
       }
     }
     case 'integer':
@@ -2012,10 +2073,29 @@ function buildIfThenElse (context, location, input) {
 }
 
 function buildValue (context, location, input) {
+  return buildValueStatements(buildNonNullValue(context, location, input), input)
+}
+
+// The statements that serialize a value, null included, from buildNonNullValue()
+function buildValueStatements (value, input) {
+  return value.nullable
+    ? `
+      if (${input} == null) {
+        json += JSON_STR_NULL
+      } else {
+    ${value.code}
+      }
+    `
+    : value.code
+}
+
+// The serializer of a value as `code`. With `nullable` it is the serializer
+// of a value that is not null, and null is left to the caller.
+function buildNonNullValue (context, location, input) {
   let schema = location.schema
 
   if (typeof schema === 'boolean') {
-    return `json += JSON.stringify(${input})`
+    return { nullable: false, code: `json += JSON.stringify(${input})` }
   }
 
   if (schema.$ref) {
@@ -2024,15 +2104,15 @@ function buildValue (context, location, input) {
   }
 
   if (schema.allOf) {
-    return buildAllOf(context, location, input)
+    return { nullable: false, code: buildAllOf(context, location, input) }
   }
 
   if (schema.anyOf || schema.oneOf) {
-    return buildOneOf(context, location, input)
+    return { nullable: false, code: buildOneOf(context, location, input) }
   }
 
   if (schema.if && (schema.then || schema.else)) {
-    return buildIfThenElse(context, location, input)
+    return { nullable: false, code: buildIfThenElse(context, location, input) }
   }
 
   if (schema.type === undefined) {
@@ -2042,33 +2122,18 @@ function buildValue (context, location, input) {
     }
   }
 
-  let code = ''
-
   const type = schema.type
-  const nullable = schema.nullable === true
-  if (nullable) {
-    code += `
-      if (${input} == null) {
-        json += JSON_STR_NULL
-      } else {
-    `
-  }
+  let code
 
   if (schema.const !== undefined) {
-    code += buildConstSerializer(location, input)
+    code = buildConstSerializer(location, input)
   } else if (Array.isArray(type)) {
-    code += buildMultiTypeSerializer(context, location, input)
+    code = buildMultiTypeSerializer(context, location, input)
   } else {
-    code += buildSingleTypeSerializer(context, location, input)
+    code = buildSingleTypeSerializer(context, location, input)
   }
 
-  if (nullable) {
-    code += `
-      }
-    `
-  }
-
-  return code
+  return { nullable: schema.nullable === true, code }
 }
 
 module.exports = build
