@@ -735,17 +735,21 @@ function inferTypeByKeyword (schema) {
 }
 
 // A pattern made only of literal characters, optionally anchored at the start,
-// matches exactly when the key contains (or starts with) that text: test it
-// with a string method instead of running the regular expression per key.
-const LITERAL_PATTERN = /^\^?[A-Za-z0-9_-]+$/
+// at the end or at both, matches exactly when the key contains, starts with,
+// ends with or is that text: test it with a string method instead of running
+// the regular expression per key. Escaped punctuation (`\.`) is literal too.
+const LITERAL_PATTERN = /^(\^?)((?:[A-Za-z0-9_ !"#%&',:;<=>@~-]|\\[!-/:-@[-^`{-~])+)(\$?)$/
+// indexed by (anchored at the start) + 2 * (anchored at the end)
+const LITERAL_PATTERN_TESTS = ['.includes(', '.startsWith(', '.endsWith(', ' === (']
 
 function buildPatternTest (pattern, keyVar) {
-  if (LITERAL_PATTERN.test(pattern)) {
-    return pattern[0] === '^'
-      ? `${keyVar}.startsWith(${JSON.stringify(pattern.slice(1))})`
-      : `${keyVar}.includes(${JSON.stringify(pattern)})`
+  const source = pattern.replace(/\\*\//g, '\\/')
+  const literal = LITERAL_PATTERN.exec(source)
+  if (literal !== null) {
+    const text = JSON.stringify(literal[2].replace(/\\(.)/g, '$1'))
+    return `${keyVar}${LITERAL_PATTERN_TESTS[literal[1].length + 2 * literal[3].length]}${text})`
   }
-  return `/${pattern.replace(/\\*\//g, '\\/')}/.test(${keyVar})`
+  return `/${source}/.test(${keyVar})`
 }
 
 function buildExtraObjectPropertiesSerializer (context, location, addComma, objVar) {
