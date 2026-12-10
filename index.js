@@ -3,15 +3,10 @@
 /* eslint no-prototype-builtins: 0 */
 
 const { RefResolver } = require('json-schema-ref-resolver')
-const { MergeError } = require('@fastify/merge-json-schemas')
 
 const Serializer = require('./lib/serializer')
-const Validator = require('./lib/validator')
-const { escapeRefForAjv } = Validator
-const { buildProjection } = require('./lib/projection')
 const Location = require('./lib/location')
 const validate = require('./lib/schema-validator')
-const mergeSchemas = require('./lib/merge-schemas')
 
 const DEFAULT_MAX_DEPTH = 100
 const NAMED_FRAGMENT_REF = /^#[a-z_][-\w._]*$/i
@@ -124,6 +119,29 @@ const IGNORED_REF_SIBLING_KEYWORDS = new Set([
 ])
 
 let schemaIdCounter = 0
+
+// Ajv is most of the load time and few schemas need it: loaded on first use.
+let Validator = null
+function loadValidator () {
+  return Validator || (Validator = require('./lib/validator'))
+}
+
+// Only needed by schemas that merge and by objectMechanism: 'native'.
+// Kept in variables: a repeated require() is slow on Bun.
+let mergeSchemas = null
+function loadMergeSchemas () {
+  return mergeSchemas || (mergeSchemas = require('./lib/merge-schemas'))
+}
+
+let MergeError = null
+function loadMergeError () {
+  return MergeError || (MergeError = require('@fastify/merge-json-schemas').MergeError)
+}
+
+let buildProjection = null
+function loadBuildProjection () {
+  return buildProjection || (buildProjection = require('./lib/projection').buildProjection)
+}
 
 function getMaxDepth (options) {
   const maxDepth = options.maxDepth === undefined ? DEFAULT_MAX_DEPTH : options.maxDepth
@@ -321,7 +339,7 @@ function resolveRef (context, location) {
     try {
       mergeLocations(context, mergedSchemaId, [location, ...siblingLocations])
     } catch (err) {
-      if (!(err instanceof MergeError)) throw err
+      if (!(err instanceof loadMergeError())) throw err
       return location
     }
     context.mergedRefsIds.set(mergedSchemaKey, mergedSchemaId)
@@ -388,7 +406,7 @@ function getSafeSchemaRef (context, location) {
 // target exists), so it is escaped for Ajv here, once at build time, rather
 // than on every validate() call at serialization time.
 function getValidatorSchemaRef (context, location) {
-  return escapeRefForAjv(resolveValidatorSchemaRef(context, location))
+  return loadValidator().escapeRefForAjv(resolveValidatorSchemaRef(context, location))
 }
 
 // The expression that validates `input` against `schemaRef` in the generated
@@ -573,7 +591,7 @@ function build (schema, options) {
   // mechanism arrays are not projectable (projectArrays), and a schema that
   // contains one is left to the string codegen below.
   if (context.objectMechanism === 'native' && projectionTier !== 0) {
-    projection = buildProjection(location, {
+    projection = loadBuildProjection()(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
       validate: (location, input) => {
@@ -639,7 +657,7 @@ function build (schema, options) {
     options.mode === 'debug'
 
   const validator = needsValidator
-    ? new Validator(
+    ? new (loadValidator())(
       options.ajv,
       options.mode === 'standalone' && options.inlineValidators
     )
@@ -1091,7 +1109,7 @@ function mergeLocations (context, mergedSchemaId, mergedLocations) {
     mergedSchemas.push(schema)
   }
 
-  const mergedSchema = mergeSchemas(mergedSchemas)
+  const mergedSchema = loadMergeSchemas()(mergedSchemas)
   const mergedLocation = new Location(mergedSchema, mergedSchemaId)
 
   context.refResolver.addSchema(mergedSchema, mergedSchemaId)
