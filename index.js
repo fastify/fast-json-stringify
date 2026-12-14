@@ -126,7 +126,8 @@ function loadValidator () {
   return Validator || (Validator = require('./lib/validator'))
 }
 
-// Only needed by schemas that merge and by objectMechanism: 'native'.
+// merge-json-schemas is only needed by schemas that merge, and the projection
+// only by objectMechanism: 'native' (the default), on its first build().
 // Kept in variables: a repeated require() is slow on Bun.
 let mergeSchemas = null
 function loadMergeSchemas () {
