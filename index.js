@@ -484,7 +484,7 @@ function build (schema, options) {
     buildingSet: new Set(),
     largeArraySize: 2e4,
     largeArrayMechanism: 'default',
-    objectMechanism: 'default',
+    objectMechanism: 'native',
     uid: 0
   }
 
@@ -814,7 +814,7 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
           json += value ? ${JSON.stringify(colon + 'true')} : ${JSON.stringify(colon + 'false')}
         } else {
           json += ${JSON.stringify(colon)}
-          json += JSON.stringify(value)
+          json += JSON.stringify(value) ?? JSON_STR_NULL
         }
       `
     } else {
@@ -914,7 +914,9 @@ function buildNonNullValueExpression (valueCode, input) {
     return `(typeof ${input} === 'string' ? asString(${input}) : ${input} == null ? JSON_STR_EMPTY_STRING : ${input} instanceof Date ? asDateTime(${input}) : ${input} instanceof RegExp ? asString(${input}.source) : asString(${input}.toString()))`
   }
   if (valueCode.startsWith('json += ') && !valueCode.includes('\n')) {
-    return valueCode.slice(8)
+    const expression = valueCode.slice(8)
+    // `a ?? b` binds looser than `+`: keep it whole inside the concatenation
+    return expression.endsWith(' ?? JSON_STR_NULL') ? `(${expression})` : expression
   }
   return null
 }
@@ -1444,7 +1446,7 @@ function buildArray (context, location, input) {
           if (i) {
             json += JSON_STR_COMMA
           }
-          json += JSON.stringify(obj[i])
+          json += JSON.stringify(obj[i]) ?? JSON_STR_NULL
         }`
       }
     } else {
@@ -1534,7 +1536,7 @@ function buildArray (context, location, input) {
       inlinedCode += `
         for (let i = ${itemsSchema.length}; i < arrayLength_${objVar}; i++) {
           !addComma_${localUid} && (addComma_${localUid} = true) || (json += JSON_STR_COMMA)
-          json += JSON.stringify(${objVar}[i])
+          json += JSON.stringify(${objVar}[i]) ?? JSON_STR_NULL
         }`
     }
   } else {
@@ -1752,7 +1754,10 @@ function buildSingleTypeSerializer (context, location, input) {
       return buildArray(context, location, input)
     }
     case undefined:
-      return `json += JSON.stringify(${input})`
+      // JSON.stringify returns undefined for undefined, functions and symbols.
+      // Write null instead, as JSON.stringify does for array items, so the
+      // output stays valid JSON.
+      return `json += JSON.stringify(${input}) ?? JSON_STR_NULL`
     default:
       throw new Error(`${schema.type} unsupported`)
   }
@@ -2095,7 +2100,7 @@ function buildNonNullValue (context, location, input) {
   let schema = location.schema
 
   if (typeof schema === 'boolean') {
-    return { nullable: false, code: `json += JSON.stringify(${input})` }
+    return { nullable: false, code: `json += JSON.stringify(${input}) ?? JSON_STR_NULL` }
   }
 
   if (schema.$ref) {
