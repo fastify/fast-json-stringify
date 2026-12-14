@@ -847,11 +847,13 @@ Set `objectMechanism: 'default'` when a benchmark on your own payloads shows
 that the generated code is faster. The two mechanisms are interchangeable at
 any time, since they produce the same output.
 
-With Fastify, pass the option through `serializerOpts`:
+With Fastify v6, pass the option through `schemaController.serializerOptions`:
 
 ```js
 const app = fastify({
-  serializerOpts: { objectMechanism: 'default' }
+  schemaController: {
+    serializerOptions: { objectMechanism: 'default' }
+  }
 })
 ```
 
