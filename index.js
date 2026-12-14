@@ -450,9 +450,26 @@ function getBranchTypes (context, schema) {
 // branch then, it would only be paid on top of the validator call.
 function haveSameBranchTypes (branchesTypes) {
   const first = branchesTypes[0]
-  return first !== null && branchesTypes.every((types) =>
-    types !== null && types.size === first.size && Array.from(types).every((type) => first.has(type))
-  )
+  if (first === null) return false
+
+  for (let i = 1; i < branchesTypes.length; i++) {
+    const types = branchesTypes[i]
+    if (types === null || types.size !== first.size) return false
+    for (const type of types) {
+      if (!first.has(type)) return false
+    }
+  }
+  return true
+}
+
+// True when the branch has no keyword other than `type` and `nullable`: the
+// type test is then the whole validation.
+function isTypeOnlyBranch (schema) {
+  const keywords = Object.keys(schema)
+  for (let i = 0; i < keywords.length; i++) {
+    if (!TYPE_ONLY_KEYWORDS.has(keywords[i])) return false
+  }
+  return true
 }
 
 // Tests the type of an anyOf/oneOf branch before calling its validator: a
@@ -460,7 +477,7 @@ function haveSameBranchTypes (branchesTypes) {
 // validator call.
 function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
   const schema = location.schema
-  const typeOnly = branchTypes !== null && Object.keys(schema).every((keyword) => TYPE_ONLY_KEYWORDS.has(keyword))
+  const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   if (branchTypes === null || (sameTypes && !typeOnly)) {
     return buildBranchValidation(context, location, input)
   }
@@ -473,7 +490,11 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   const schemaRef = getValidatorSchemaRef(context, location)
   context.validatorSchemaRefs.add(schemaRef)
   const name = getValidatorName(context, schemaRef)
-  const typeTest = Array.from(types, (type) => AJV_TYPE_TESTS[type](input)).join(' || ')
+  let typeTest = ''
+  for (const type of types) {
+    if (typeTest !== '') typeTest += ' || '
+    typeTest += AJV_TYPE_TESTS[type](input)
+  }
 
   return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
 }
@@ -1945,7 +1966,10 @@ function buildOneOf (context, location, input) {
 
   let code = ''
 
-  const branchesTypes = oneOfs.map((option) => getBranchTypes(context, option))
+  const branchesTypes = new Array(oneOfs.length)
+  for (let index = 0; index < oneOfs.length; index++) {
+    branchesTypes[index] = getBranchTypes(context, oneOfs[index])
+  }
   const sameTypes = haveSameBranchTypes(branchesTypes)
 
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
