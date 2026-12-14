@@ -22,6 +22,16 @@ const corpus = [
   'mixed ' + 'é'.repeat(60) + ' \u2028 \u2029'
 ]
 
+test('escapeStringBody returns the content of the JSON string, without the quotes', t => {
+  t.plan(corpus.length * 2)
+  const serializer = new Serializer()
+  for (const str of corpus) {
+    const expected = JSON.stringify(str).slice(1, -1)
+    t.assert.equal(Serializer.escapeStringBody(str), expected)
+    t.assert.equal(serializer.asStringBody(str), expected)
+  }
+})
+
 test('escapeStringLoop and escapeStringNative match JSON.stringify', t => {
   t.plan(corpus.length * 3)
   const serializer = new Serializer()
