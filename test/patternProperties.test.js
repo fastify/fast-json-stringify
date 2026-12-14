@@ -210,3 +210,42 @@ test('patternProperties - anchored and non-literal patterns', (t) => {
   const obj = { user_name: 'a', my_user_x: 'b', user_1: 1, n2: '2', n2x: 3 }
   t.assert.equal(stringify(obj), '{"user_name":"a","user_1":"1","n2":2}')
 })
+
+test('patternProperties - keys tested with string methods match the regular expression', (t) => {
+  // Literal patterns are tested with includes/startsWith/endsWith/=== instead
+  // of the regular expression: both must pick the same keys.
+  const patterns = [
+    // literal
+    'id', '^id', 'id$', '^id$', 'x-y_z', 'a b', 'a"b', "a'b", 'a,b:c;d<e>f=g!h@i~j#k%l&m',
+    'a\\.b', '^a\\.b$', 'a\\/b', 'a/b', 'a\\\\b', 'a\\$', '\\^a', 'a\\$$', 'a\\\\$', 'a\\-b', 'a\\?',
+    // not literal
+    'a.b', '\\d', 'a\\d', '\\w$', 'a\\b', '\\n', '\\0', '\\x41', '\\u0041', '\\cA', '[ab]', '[^a]',
+    'a+', 'a*', 'a?', 'a{2}', 'a|b', '(a)', '(?:a)', 'a^', '$a', 'a$b', '^^a', 'a$$', '^', '$', '^$',
+    'é', '^é$', '😀', '😀$', 'ID'
+  ]
+  const keys = [
+    '', 'id', 'ID', 'x_id', 'id_x', 'x_id_x', 'idid', 'id\n', '\nid', 'x-y_z', 'a.b', 'axb', 'a/b', 'a\\b',
+    'a$', '^a', 'a-b', 'a?', 'a b', 'a"b', "a'b", 'a,b:c;d<e>f=g!h@i~j#k%l&m', 'a', 'aa', 'b', 'ab', '1', 'a1',
+    'A', 'é', 'xé', 'é\n', '😀', 'x😀', '😀x'
+  ]
+  const input = {}
+  for (const key of keys) input[key] = key
+
+  t.plan(patterns.length * 2)
+  for (const objectMechanism of ['native', 'default']) {
+    for (const pattern of patterns) {
+      const stringify = build({
+        type: 'object',
+        patternProperties: { [pattern]: { type: 'string' } },
+        additionalProperties: false
+      }, { objectMechanism })
+
+      const regExp = new RegExp(pattern)
+      const expected = {}
+      for (const key of Object.keys(input)) {
+        if (regExp.test(key)) expected[key] = key
+      }
+      t.assert.equal(stringify(input), JSON.stringify(expected), `${objectMechanism} ${pattern}`)
+    }
+  }
+})
