@@ -1,7 +1,10 @@
 'use strict'
 
 const { test } = require('node:test')
-const build = require('..')
+const fastJsonStringify = require('..')
+
+// These tests exercise the array fast paths of the default mechanism.
+const build = (schema, options) => fastJsonStringify(schema, { ...options, objectMechanism: 'default' })
 
 // The copy-then-JSON.stringify fast path for primitive arrays must produce the
 // same output whether or not Array.prototype.toJSON has been patched, and must

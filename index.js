@@ -484,7 +484,7 @@ function build (schema, options) {
     buildingSet: new Set(),
     largeArraySize: 2e4,
     largeArrayMechanism: 'default',
-    objectMechanism: 'default',
+    objectMechanism: 'native',
     uid: 0
   }
 
@@ -814,7 +814,7 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
           json += value ? ${JSON.stringify(colon + 'true')} : ${JSON.stringify(colon + 'false')}
         } else {
           json += ${JSON.stringify(colon)}
-          json += JSON.stringify(value)
+          json += JSON.stringify(value) ?? JSON_STR_NULL
         }
       `
     } else {
@@ -1387,7 +1387,7 @@ function buildArray (context, location, input) {
           if (i) {
             json += JSON_STR_COMMA
           }
-          json += JSON.stringify(obj[i])
+          json += JSON.stringify(obj[i]) ?? JSON_STR_NULL
         }`
       }
     } else {
@@ -1477,7 +1477,7 @@ function buildArray (context, location, input) {
       inlinedCode += `
         for (let i = ${itemsSchema.length}; i < arrayLength_${objVar}; i++) {
           !addComma_${localUid} && (addComma_${localUid} = true) || (json += JSON_STR_COMMA)
-          json += JSON.stringify(${objVar}[i])
+          json += JSON.stringify(${objVar}[i]) ?? JSON_STR_NULL
         }`
     }
   } else {
@@ -1647,6 +1647,9 @@ function buildMultiTypeSerializer (context, location, input) {
 
 // Untyped value: numbers, booleans, null and short strings are written
 // directly, with the output of JSON.stringify; the rest goes through it.
+// JSON.stringify returns undefined for undefined, functions and symbols:
+// write null instead, as JSON.stringify does for array items, so the output
+// stays valid JSON.
 function buildUntypedValue (input) {
   return `(
     typeof ${input} === 'string'
@@ -1655,7 +1658,7 @@ function buildUntypedValue (input) {
         ? (Number.isFinite(${input}) ? '' + ${input} : JSON_STR_NULL)
         : typeof ${input} === 'boolean'
           ? (${input} ? 'true' : 'false')
-          : ${input} === null ? JSON_STR_NULL : JSON.stringify(${input})
+          : ${input} === null ? JSON_STR_NULL : (JSON.stringify(${input}) ?? JSON_STR_NULL)
   )`
 }
 
