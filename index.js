@@ -1896,15 +1896,17 @@ function buildMultiTypeSerializer (context, location, input) {
   return code
 }
 
-// Untyped value: numbers, booleans, null and short strings are written
-// directly, with the output of JSON.stringify; the rest goes through it.
+// Untyped value: numbers, booleans and null are written directly, with the
+// output of JSON.stringify; the rest goes through it. Strings are left to
+// JSON.stringify: on Bun the string check made strings of 8 characters and
+// more, and arrays, about 15% slower.
 // JSON.stringify returns undefined for undefined, functions and symbols:
 // write null instead, as JSON.stringify does for array items, so the output
 // stays valid JSON.
 // Kept on one line and ending in `?? JSON_STR_NULL`: buildNonNullValueExpression()
 // then puts it in parentheses and the key is appended in the same statement.
 function buildUntypedValue (input) {
-  return `typeof ${input} === 'string' && ${input}.length < 8 ? asString(${input}) : typeof ${input} === 'number' ? (Number.isFinite(${input}) ? '' + ${input} : JSON_STR_NULL) : typeof ${input} === 'boolean' ? (${input} ? 'true' : 'false') : ${input} === null ? JSON_STR_NULL : JSON.stringify(${input}) ?? JSON_STR_NULL`
+  return `typeof ${input} === 'number' ? (Number.isFinite(${input}) ? '' + ${input} : JSON_STR_NULL) : typeof ${input} === 'boolean' ? (${input} ? 'true' : 'false') : ${input} === null ? JSON_STR_NULL : JSON.stringify(${input}) ?? JSON_STR_NULL`
 }
 
 function buildPlainStringSerializer (input) {
