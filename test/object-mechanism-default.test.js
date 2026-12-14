@@ -64,6 +64,8 @@ test('objectMechanism default: a property is read once and written with its key'
     [{ type: 'number' }, 1.5, 1.5],
     [{ type: 'integer' }, 2, 2],
     [{ type: 'boolean' }, true, true],
+    [{ type: 'boolean' }, 0, false],
+    [{ type: 'boolean' }, 'yes', true],
     [{ type: 'null' }, null, null],
     [{ type: 'number', nullable: true }, null, null],
     [{ type: 'boolean', nullable: true }, false, false],

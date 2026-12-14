@@ -924,6 +924,14 @@ function buildNonNullValueExpression (valueCode, input) {
 // Appends key and value in one statement when the value is one expression:
 // JavaScriptCore then builds a single rope.
 function buildPropertyAppend (keyPrefix, value, input) {
+  // A boolean and a `null` are one of two or one known texts: write them as one
+  // literal with the key. asBoolean() only looks at the truthiness of the value.
+  if (!value.nullable && value.code === `json += asBoolean(${input})`) {
+    return `json += ${input} ? ${JSON.stringify(JSON.parse(keyPrefix) + 'true')} : ${JSON.stringify(JSON.parse(keyPrefix) + 'false')}`
+  }
+  if (!value.nullable && value.code === 'json += JSON_STR_NULL') {
+    return `json += ${JSON.stringify(JSON.parse(keyPrefix) + 'null')}`
+  }
   const expression = buildPropertyValueExpression(value, input)
   if (expression === null) {
     return `json += ${keyPrefix}
@@ -941,6 +949,13 @@ function buildPropertyAppend (keyPrefix, value, input) {
 function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
   const commaPrefix = JSON.stringify(',' + keyColon)
   const openPrefix = JSON.stringify('{' + keyColon)
+  const prefix = (text) => `(${commaFlag} ? ${JSON.stringify(',' + keyColon + text)} : ((${commaFlag} = true), ${JSON.stringify('{' + keyColon + text)}))`
+  if (!value.nullable && value.code === `json += asBoolean(${input})`) {
+    return `json += ${input} ? ${prefix('true')} : ${prefix('false')}`
+  }
+  if (!value.nullable && value.code === 'json += JSON_STR_NULL') {
+    return `json += ${prefix('null')}`
+  }
   const expression = buildPropertyValueExpression(value, input)
   if (expression === null) {
     return `json += ${commaFlag} ? ${commaPrefix} : ((${commaFlag} = true), ${openPrefix})
