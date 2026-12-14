@@ -484,7 +484,7 @@ function build (schema, options) {
     buildingSet: new Set(),
     largeArraySize: 2e4,
     largeArrayMechanism: 'default',
-    objectMechanism: 'default',
+    objectMechanism: 'native',
     uid: 0
   }
 
