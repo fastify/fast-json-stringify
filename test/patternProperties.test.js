@@ -210,3 +210,58 @@ test('patternProperties - anchored and non-literal patterns', (t) => {
   const obj = { user_name: 'a', my_user_x: 'b', user_1: 1, n2: '2', n2x: 3 }
   t.assert.equal(stringify(obj), '{"user_name":"a","user_1":"1","n2":2}')
 })
+
+test('patternProperties - keys are written the same on every call', (t) => {
+  // The `"key":` text of a patternProperties key is remembered between calls,
+  // up to a bound. Every call must write what JSON.stringify writes: on the
+  // first call, from the cache, past the cache size, once the cache is
+  // dropped, and in a second serializer that met the same keys.
+  const keys = [
+    'a', 'kk', 'same_prefix_1', 'same_prefix_2', '"', '\\', 'line\nbreak', '\u0000', '\u001f', '\u2028', '\ud800', '😀', 'é',
+    '__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf',
+    '0', '10', '-1', '1.5', '', 'k'.repeat(64), 'k'.repeat(65), 'x\n'.repeat(2500)
+  ]
+  const ownProperties = (names, value) => {
+    const obj = {}
+    for (let i = 0; i < names.length; i++) {
+      Object.defineProperty(obj, names[i], { value, enumerable: true })
+    }
+    return obj
+  }
+  // The first matching pattern gives the type: '1' is written as 1 under
+  // '^k' and as "1" under '.*'.
+  const expected = (input, integerFirst) => {
+    const names = Object.keys(input)
+    const out = {}
+    for (let i = 0; i < names.length; i++) {
+      const value = integerFirst && names[i][0] === 'k' ? Number(input[names[i]]) : input[names[i]]
+      Object.defineProperty(out, names[i], { value, enumerable: true })
+    }
+    return JSON.stringify(out)
+  }
+
+  const integerFirst = build({
+    type: 'object',
+    patternProperties: { '^k': { type: 'integer' }, '.*': { type: 'string' } }
+  })
+  const stringFirst = build({
+    type: 'object',
+    patternProperties: { '.*': { type: 'string' }, '^k': { type: 'integer' } }
+  })
+
+  const input = ownProperties(keys, '1')
+  const many = []
+  for (let i = 0; i < 2000; i++) many.push('id' + i + (i % 3 === 0 ? '"' : ''))
+  const manyInput = ownProperties(many, '1')
+
+  for (let call = 0; call < 3; call++) {
+    t.assert.equal(integerFirst(input), expected(input, true))
+    t.assert.equal(stringFirst(input), expected(input, false))
+  }
+  // More distinct keys than the cache holds, then more misses than it allows.
+  for (let call = 0; call < 2; call++) {
+    t.assert.equal(integerFirst(manyInput), expected(manyInput, true))
+  }
+  t.assert.equal(integerFirst(input), expected(input, true))
+  t.assert.equal(stringFirst(input), expected(input, false))
+})
