@@ -672,7 +672,7 @@ function build (schema, options) {
     }
   }
 
-  if (options.largeArraySize) {
+  if (options.largeArraySize != null) {
     const largeArraySizeType = typeof options.largeArraySize
     let parsedNumber
 
