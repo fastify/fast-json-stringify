@@ -3,15 +3,10 @@
 /* eslint no-prototype-builtins: 0 */
 
 const { RefResolver } = require('json-schema-ref-resolver')
-const { MergeError } = require('@fastify/merge-json-schemas')
 
 const Serializer = require('./lib/serializer')
-const Validator = require('./lib/validator')
-const { escapeRefForAjv } = Validator
-const { buildProjection } = require('./lib/projection')
 const Location = require('./lib/location')
 const validate = require('./lib/schema-validator')
-const mergeSchemas = require('./lib/merge-schemas')
 
 const DEFAULT_MAX_DEPTH = 100
 const NAMED_FRAGMENT_REF = /^#[a-z_][-\w._]*$/i
@@ -52,29 +47,6 @@ const PRIMITIVE_FAST_PATH_MIN_LENGTH = [{ integer: 3e5, number: 3e5, string: 128
 const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
 const INTEGER_ARRAY_FAST_PATH = { condition: 'Number.isInteger(v)', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer }
 const NUMBER_ARRAY_FAST_PATH = { condition: 'typeof v === \'number\' && v === v', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.number }
-
-const singleSchemaKeywords = [
-  'additionalItems',
-  'additionalProperties',
-  'contains',
-  'else',
-  'if',
-  'not',
-  'propertyNames',
-  'then'
-]
-
-const arraySchemaKeywords = [
-  'allOf',
-  'anyOf',
-  'oneOf'
-]
-
-const objectSchemaKeywords = [
-  'definitions',
-  'patternProperties',
-  'properties'
-]
 
 const serializerFns = `
 const {
@@ -125,6 +97,30 @@ const IGNORED_REF_SIBLING_KEYWORDS = new Set([
 
 let schemaIdCounter = 0
 
+// Ajv is most of the load time and few schemas need it: loaded on first use.
+let Validator = null
+function loadValidator () {
+  return Validator || (Validator = require('./lib/validator'))
+}
+
+// merge-json-schemas is only needed by schemas that merge, and the projection
+// only by objectMechanism: 'native' (the default), on its first build().
+// Kept in variables: a repeated require() is slow on Bun.
+let mergeSchemas = null
+function loadMergeSchemas () {
+  return mergeSchemas || (mergeSchemas = require('./lib/merge-schemas'))
+}
+
+let MergeError = null
+function loadMergeError () {
+  return MergeError || (MergeError = require('@fastify/merge-json-schemas').MergeError)
+}
+
+let buildProjection = null
+function loadBuildProjection () {
+  return buildProjection || (buildProjection = require('./lib/projection').buildProjection)
+}
+
 function getMaxDepth (options) {
   const maxDepth = options.maxDepth === undefined ? DEFAULT_MAX_DEPTH : options.maxDepth
   if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > DEFAULT_MAX_DEPTH) {
@@ -138,8 +134,12 @@ function schemaDepthError (maxDepth, name) {
   return new Error(`${prefix}schema exceeds maximum depth of ${maxDepth}`)
 }
 
+// What assertObjectDepth reports about the objects it walked
+const HAS_REF = 1
+const HAS_ID = 2
+
 function assertObjectDepth (schema, maxDepth, name) {
-  if (typeof schema !== 'object' || schema === null) return false
+  if (typeof schema !== 'object' || schema === null) return 0
 
   // Iterative depth-first walk. `values` and `depths` hold the pending nodes.
   // `path[d]` is the ancestor at depth d of the current node, so a node that
@@ -148,7 +148,7 @@ function assertObjectDepth (schema, maxDepth, name) {
   const values = [schema]
   const depths = [0]
   const path = []
-  let hasRef = false
+  let flags = 0
 
   while (values.length > 0) {
     const value = values.pop()
@@ -167,10 +167,15 @@ function assertObjectDepth (schema, maxDepth, name) {
     }
     path.push(value)
 
+    // Read the way RefResolver.addSchema reads it, on the same objects
+    if (value.$id !== undefined) {
+      flags |= HAS_ID
+    }
+
     for (const key in value) {
       const child = value[key]
       if (key === '$ref' && typeof child === 'string') {
-        hasRef = true
+        flags |= HAS_REF
       }
       // Primitive values cannot contain cycles or contribute object depth.
       if (typeof child === 'object' && child !== null) {
@@ -180,63 +185,83 @@ function assertObjectDepth (schema, maxDepth, name) {
     }
   }
 
-  return hasRef
+  return flags
 }
 
+function pushSchema (schemas, depths, schema, depth) {
+  if (typeof schema === 'object' && schema !== null) {
+    schemas.push(schema)
+    depths.push(depth)
+  }
+}
+
+function pushSchemaArray (schemas, depths, nestedSchemas, depth) {
+  if (Array.isArray(nestedSchemas)) {
+    for (const nestedSchema of nestedSchemas) {
+      schemas.push(nestedSchema)
+      depths.push(depth)
+    }
+  }
+}
+
+function pushSchemaMap (schemas, depths, nestedSchemas, depth) {
+  if (typeof nestedSchemas === 'object' && nestedSchemas !== null) {
+    for (const key of Object.keys(nestedSchemas)) {
+      schemas.push(nestedSchemas[key])
+      depths.push(depth)
+    }
+  }
+}
+
+// Keywords are read by name: a missing property is much cheaper to look up
+// by a constant key than by a computed one.
 function assertSchemaDepth (schema, maxDepth, name) {
-  const stack = [{ schema, depth: 0 }]
+  const schemas = [schema]
+  const depths = [0]
 
-  while (stack.length > 0) {
-    const entry = stack.pop()
-    const currentSchema = entry.schema
+  while (schemas.length > 0) {
+    const currentSchema = schemas.pop()
+    const depth = depths.pop()
 
-    if (entry.depth > maxDepth) {
+    if (depth > maxDepth) {
       throw schemaDepthError(maxDepth, name)
     }
 
     if (typeof currentSchema !== 'object' || currentSchema === null) continue
 
-    const nestedDepth = entry.depth + 1
+    const nestedDepth = depth + 1
 
-    for (const keyword of singleSchemaKeywords) {
-      if (typeof currentSchema[keyword] === 'object' && currentSchema[keyword] !== null) {
-        stack.push({ schema: currentSchema[keyword], depth: nestedDepth })
-      }
-    }
+    pushSchema(schemas, depths, currentSchema.additionalItems, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.additionalProperties, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.contains, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.else, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.if, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.not, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.propertyNames, nestedDepth)
+    pushSchema(schemas, depths, currentSchema.then, nestedDepth)
 
-    for (const keyword of arraySchemaKeywords) {
-      const schemas = currentSchema[keyword]
-      if (Array.isArray(schemas)) {
-        for (const nestedSchema of schemas) {
-          stack.push({ schema: nestedSchema, depth: nestedDepth })
-        }
-      }
-    }
+    pushSchemaArray(schemas, depths, currentSchema.allOf, nestedDepth)
+    pushSchemaArray(schemas, depths, currentSchema.anyOf, nestedDepth)
+    pushSchemaArray(schemas, depths, currentSchema.oneOf, nestedDepth)
 
     const items = currentSchema.items
     if (Array.isArray(items)) {
-      for (const nestedSchema of items) {
-        stack.push({ schema: nestedSchema, depth: nestedDepth })
-      }
-    } else if (typeof items === 'object' && items !== null) {
-      stack.push({ schema: items, depth: nestedDepth })
+      pushSchemaArray(schemas, depths, items, nestedDepth)
+    } else {
+      pushSchema(schemas, depths, items, nestedDepth)
     }
 
-    for (const keyword of objectSchemaKeywords) {
-      const schemas = currentSchema[keyword]
-      if (typeof schemas === 'object' && schemas !== null) {
-        for (const key of Object.keys(schemas)) {
-          stack.push({ schema: schemas[key], depth: nestedDepth })
-        }
-      }
-    }
+    pushSchemaMap(schemas, depths, currentSchema.definitions, nestedDepth)
+    pushSchemaMap(schemas, depths, currentSchema.patternProperties, nestedDepth)
+    pushSchemaMap(schemas, depths, currentSchema.properties, nestedDepth)
 
     const dependencies = currentSchema.dependencies
     if (typeof dependencies === 'object' && dependencies !== null) {
       for (const key of Object.keys(dependencies)) {
         const dependency = dependencies[key]
         if (!Array.isArray(dependency)) {
-          stack.push({ schema: dependency, depth: nestedDepth })
+          schemas.push(dependency)
+          depths.push(nestedDepth)
         }
       }
     }
@@ -284,7 +309,7 @@ function resolveRef (context, location) {
     const schemaId = ref.slice(0, hashIndex) || location.schemaId
     const jsonPointer = ref.slice(hashIndex) || '#'
 
-    const schema = context.refResolver.getSchema(schemaId, jsonPointer)
+    const schema = getRefResolver(context).getSchema(schemaId, jsonPointer)
     if (schema === null) {
       throw new Error(`Cannot find reference "${ref}"`)
     }
@@ -318,13 +343,17 @@ function resolveRef (context, location) {
   let mergedSchemaId = context.mergedRefsIds.get(mergedSchemaKey)
   if (mergedSchemaId === undefined) {
     mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+    // Until the merge is memoized below, resolving this $ref again takes
+    // another id: detectRecursiveSchemas must not skip a repeat of this call.
+    context.unmemoizedMerges++
     try {
       mergeLocations(context, mergedSchemaId, [location, ...siblingLocations])
     } catch (err) {
-      if (!(err instanceof MergeError)) throw err
+      if (!(err instanceof loadMergeError())) throw err
       return location
     }
     context.mergedRefsIds.set(mergedSchemaKey, mergedSchemaId)
+    context.unmemoizedMerges--
   }
 
   return getMergedLocation(context, mergedSchemaId)
@@ -355,8 +384,18 @@ function getSchemaDependencies (refResolver, schemaId) {
   return dependencies
 }
 
+// The RefResolver of a build, created with the root schema registered in it
+// the first time it is needed (see build()).
+function getRefResolver (context) {
+  if (context.refResolver === null) {
+    context.refResolver = new RefResolver()
+    context.refResolver.addSchema(context.schema, context.rootSchemaId)
+  }
+  return context.refResolver
+}
+
 function getMergedLocation (context, mergedSchemaId) {
-  const mergedSchema = context.refResolver.getSchema(mergedSchemaId, '#')
+  const mergedSchema = getRefResolver(context).getSchema(mergedSchemaId, '#')
   return new Location(mergedSchema, mergedSchemaId, '#')
 }
 
@@ -388,7 +427,7 @@ function getSafeSchemaRef (context, location) {
 // target exists), so it is escaped for Ajv here, once at build time, rather
 // than on every validate() call at serialization time.
 function getValidatorSchemaRef (context, location) {
-  return escapeRefForAjv(resolveValidatorSchemaRef(context, location))
+  return loadValidator().escapeRefForAjv(resolveValidatorSchemaRef(context, location))
 }
 
 // The expression that validates `input` against `schemaRef` in the generated
@@ -396,19 +435,107 @@ function getValidatorSchemaRef (context, location) {
 // (Ajv normalizes the ref and walks its registries on every call), so each ref
 // gets one variable in the serializer scope that holds its validation function.
 // It is filled on first use: the schema is still compiled lazily, as before.
-function buildValidation (context, schemaRef, input) {
+function getValidatorName (context, schemaRef) {
   let name = context.validatorFunctions.get(schemaRef)
   if (name === undefined) {
     name = `validate_${context.validatorFunctions.size}`
     context.validatorFunctions.set(schemaRef, name)
   }
-  return `(${name} || (${name} = validator.getSchemaValidator(${JSON.stringify(schemaRef)})))(${input})`
+  return name
+}
+
+function buildValidator (name, schemaRef) {
+  return `(${name} || (${name} = validator.getSchemaValidator(${JSON.stringify(schemaRef)})))`
+}
+
+function buildValidation (context, schemaRef, input) {
+  return `${buildValidator(getValidatorName(context, schemaRef), schemaRef)}(${input})`
 }
 
 function buildBranchValidation (context, location, input) {
   const schemaRef = getValidatorSchemaRef(context, location)
   context.validatorSchemaRefs.add(schemaRef)
   return buildValidation(context, schemaRef, input)
+}
+
+// The type checks Ajv generates with its default options.
+const AJV_TYPE_TESTS = {
+  string: (data) => `typeof ${data} === "string"`,
+  number: (data) => `(typeof ${data} == "number" && isFinite(${data}))`,
+  integer: (data) => `(typeof ${data} == "number" && !(${data} % 1) && !isNaN(${data}) && isFinite(${data}))`,
+  boolean: (data) => `typeof ${data} === "boolean"`,
+  null: (data) => `${data} === null`,
+  array: (data) => `Array.isArray(${data})`,
+  object: (data) => `(${data} && typeof ${data} == "object" && !Array.isArray(${data}))`,
+  // fjs_type: an object with toJSON passes for a string
+  toJSON: (data) => `(${data} && typeof ${data} == "object" && !Array.isArray(${data}) && typeof ${data}.toJSON === "function")`
+}
+
+const TYPE_ONLY_KEYWORDS = new Set(['type', 'nullable'])
+
+// The types an anyOf/oneOf branch accepts, or null when they cannot be told
+// from the branch itself. Only with the default Ajv options.
+function getBranchTypes (context, schema) {
+  if (context.options.ajv !== undefined || schema.type === undefined || schema.$ref !== undefined) {
+    return null
+  }
+
+  const types = new Set([].concat(schema.type))
+  if (schema.nullable === true) types.add('null')
+  return types
+}
+
+// True when every branch accepts the same types: a type test cannot exclude a
+// branch then, it would only be paid on top of the validator call.
+function haveSameBranchTypes (branchesTypes) {
+  const first = branchesTypes[0]
+  if (first === null) return false
+
+  for (let i = 1; i < branchesTypes.length; i++) {
+    const types = branchesTypes[i]
+    if (types === null || types.size !== first.size) return false
+    for (const type of types) {
+      if (!first.has(type)) return false
+    }
+  }
+  return true
+}
+
+// True when the branch has no keyword other than `type` and `nullable`: the
+// type test is then the whole validation.
+function isTypeOnlyBranch (schema) {
+  const keywords = Object.keys(schema)
+  for (let i = 0; i < keywords.length; i++) {
+    if (!TYPE_ONLY_KEYWORDS.has(keywords[i])) return false
+  }
+  return true
+}
+
+// Tests the type of an anyOf/oneOf branch before calling its validator: a
+// failed validation allocates an error. A branch with only `type` needs no
+// validator call.
+function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
+  const schema = location.schema
+  const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
+  if (branchTypes === null || (sameTypes && !typeOnly)) {
+    return buildBranchValidation(context, location, input)
+  }
+
+  const types = new Set(branchTypes)
+  // fjs_type: an object with toJSON passes for a string. The validator reads
+  // toJSON itself, so before a validator call the test only lets objects in.
+  if (types.has('string') && !types.has('object')) types.add(typeOnly ? 'toJSON' : 'object')
+
+  const schemaRef = getValidatorSchemaRef(context, location)
+  context.validatorSchemaRefs.add(schemaRef)
+  const name = getValidatorName(context, schemaRef)
+  let typeTest = ''
+  for (const type of types) {
+    if (typeTest !== '') typeTest += ' || '
+    typeTest += AJV_TYPE_TESTS[type](input)
+  }
+
+  return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
 }
 
 function resolveValidatorSchemaRef (context, location) {
@@ -435,12 +562,12 @@ function resolveValidatorSchemaRef (context, location) {
   if (
     (isBareRef || isNamedFragmentRef || isJsonPointerRef) &&
     refSchemaId &&
-    context.refResolver.hasSchema(refSchemaId)
+    getRefResolver(context).hasSchema(refSchemaId)
   ) {
-    const refSchema = context.refResolver.getSchema(refSchemaId)
+    const refSchema = getRefResolver(context).getSchema(refSchemaId)
     const refSubSchema = isBareRef
       ? refSchema
-      : context.refResolver.getSchema(refSchemaId, refJsonPointer)
+      : getRefResolver(context).getSchema(refSchemaId, refJsonPointer)
     const hasRelativeSchemaId = (
       typeof refSchema.$id === 'string' &&
       refSchema.$id.charAt(0) === '#'
@@ -456,13 +583,23 @@ function resolveValidatorSchemaRef (context, location) {
   return schemaRef
 }
 
+// functions.join('\n') as a rope: the source is copied once, when compiled
+function joinFunctions (functions) {
+  let code = ''
+  for (let i = 0; i < functions.length; i++) {
+    code += i === 0 ? functions[i] : '\n' + functions[i]
+  }
+  return code
+}
+
 function build (schema, options) {
   options = options || {}
 
   const maxDepth = getMaxDepth(options)
   // assertObjectDepth also reports whether any $ref appears; recursive-schema
   // detection is only needed when $ref can form cycles.
-  let hasRef = assertObjectDepth(schema, maxDepth)
+  const schemaFlags = assertObjectDepth(schema, maxDepth)
+  let hasRef = (schemaFlags & HAS_REF) !== 0
   assertSchemaDepth(schema, maxDepth)
   isValidSchema(schema)
 
@@ -471,39 +608,44 @@ function build (schema, options) {
     functionsCounter: 0,
     functionsNamesBySchema: new Map(),
     options,
-    refResolver: new RefResolver(),
+    schema,
+    refResolver: null,
     rootSchemaId: schema.$id || `__fjs_root_${schemaIdCounter++}`,
     validatorSchemasIds: new Set(),
     validatorSchemaRefs: new Set(),
     validatorFunctions: new Map(),
     mergedSchemasIds: new Map(),
     mergedRefsIds: new Map(),
+    unmemoizedMerges: 0,
     maxDepth,
     recursiveSchemas: new Set(),
     recursivePaths: new Set(),
     buildingSet: new Set(),
     largeArraySize: 2e4,
+    hasPatternKeys: false,
     largeArrayMechanism: 'default',
     objectMechanism: 'native',
     uid: 0
   }
 
-  const schemaId = getSchemaId(schema, context.rootSchemaId)
-  if (!context.refResolver.hasSchema(schemaId)) {
-    context.refResolver.addSchema(schema, context.rootSchemaId)
+  // Without an $id anywhere, registering the schema cannot throw: leave it to
+  // the first use of the resolver (see getRefResolver()).
+  if ((schemaFlags & HAS_ID) !== 0) {
+    getRefResolver(context)
   }
 
   if (options.schema) {
+    const refResolver = getRefResolver(context)
     for (const key in options.schema) {
       const schema = options.schema[key]
       const schemaId = getSchemaId(schema, key)
-      if (!context.refResolver.hasSchema(schemaId)) {
-        if (assertObjectDepth(schema, maxDepth, key)) {
+      if (!refResolver.hasSchema(schemaId)) {
+        if ((assertObjectDepth(schema, maxDepth, key) & HAS_REF) !== 0) {
           hasRef = true
         }
         assertSchemaDepth(schema, maxDepth, key)
         isValidSchema(schema, key)
-        context.refResolver.addSchema(schema, key)
+        refResolver.addSchema(schema, key)
       }
     }
   }
@@ -530,7 +672,7 @@ function build (schema, options) {
     }
   }
 
-  if (options.largeArraySize) {
+  if (options.largeArraySize != null) {
     const largeArraySizeType = typeof options.largeArraySize
     let parsedNumber
 
@@ -573,7 +715,7 @@ function build (schema, options) {
   // mechanism arrays are not projectable (projectArrays), and a schema that
   // contains one is left to the string codegen below.
   if (context.objectMechanism === 'native' && projectionTier !== 0) {
-    projection = buildProjection(location, {
+    projection = loadBuildProjection()(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
       validate: (location, input) => {
@@ -602,6 +744,7 @@ function build (schema, options) {
     const JSON_STR_EMPTY_STRING = JSON_STR_QUOTE + JSON_STR_QUOTE
     const JSON_STR_NULL = 'null'
     ${[...context.validatorFunctions.values()].map((name) => `let ${name}`).join('\n    ')}
+    ${context.hasPatternKeys ? KEY_SERIALIZER : ''}
   `
 
   // If we have only the invocation of the 'anonymous0' function, we would
@@ -613,7 +756,7 @@ function build (schema, options) {
     contextFunctionCode += projection
   } else if (code === 'json += anonymous0(input)') {
     contextFunctionCode += `
-    ${context.functions.join('\n')}
+    ${joinFunctions(context.functions)}
     const main = anonymous0
     return main
     `
@@ -624,7 +767,7 @@ function build (schema, options) {
       ${code}
       return json
     }
-    ${context.functions.join('\n')}
+    ${joinFunctions(context.functions)}
     return main
     `
   }
@@ -639,7 +782,7 @@ function build (schema, options) {
     options.mode === 'debug'
 
   const validator = needsValidator
-    ? new Validator(
+    ? new (loadValidator())(
       options.ajv,
       options.mode === 'standalone' && options.inlineValidators
     )
@@ -647,12 +790,13 @@ function build (schema, options) {
 
   if (validator !== null) {
     for (const schemaId of context.validatorSchemasIds) {
-      const schema = context.refResolver.getSchema(schemaId)
-      validator.addSchema(schema, schemaId, context.refResolver)
+      const refResolver = getRefResolver(context)
+      const schema = refResolver.getSchema(schemaId)
+      validator.addSchema(schema, schemaId, refResolver)
 
-      const dependencies = getSchemaDependencies(context.refResolver, schemaId)
+      const dependencies = getSchemaDependencies(refResolver, schemaId)
       for (const [schemaId, schema] of Object.entries(dependencies)) {
-        validator.addSchema(schema, schemaId, context.refResolver)
+        validator.addSchema(schema, schemaId, refResolver)
       }
     }
 
@@ -752,6 +896,26 @@ function buildPatternTest (pattern, keyVar) {
   return `/${source}/.test(${keyVar})`
 }
 
+// patternProperties keys usually recur between calls: keep their `"key":`
+// text. The cache is bounded and dropped for good once it keeps missing.
+const KEY_CACHE_SIZE = 256
+const KEY_CACHE_MAX_KEY_LENGTH = 64
+const KEY_CACHE_MAX_MISSES = 1024
+const KEY_SERIALIZER = `
+    let keyCache = new Map()
+    let keyCacheMisses = 0
+    function asKey (key) {
+      if (keyCache === null || key.length > ${KEY_CACHE_MAX_KEY_LENGTH}) return asString(key) + JSON_STR_COLONS
+      let json = keyCache.get(key)
+      if (json === undefined) {
+        json = asString(key) + JSON_STR_COLONS
+        if (keyCache.size < ${KEY_CACHE_SIZE}) keyCache.set(key, json)
+        else if (++keyCacheMisses > ${KEY_CACHE_MAX_MISSES}) keyCache = null
+      }
+      return json
+    }
+`
+
 function buildExtraObjectPropertiesSerializer (context, location, addComma, objVar) {
   const schema = location.schema
   const propertiesKeys = Object.keys(schema.properties || {})
@@ -772,12 +936,13 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
 
   if (patternPropertiesSchema !== undefined) {
     for (const propertyKey in patternPropertiesSchema) {
+      context.hasPatternKeys = true
       const propertyLocation = patternPropertiesLocation.getPropertyLocation(propertyKey)
 
       code += `
         if (${buildPatternTest(propertyKey, 'key')}) {
           ${addComma}
-          json += asString(key) + JSON_STR_COLONS
+          json += asKey(key)
           ${buildValue(context, propertyLocation, 'value')}
           continue
         }
@@ -905,25 +1070,109 @@ function buildStringValue (schema, input, prefix) {
   `
 }
 
+// The serializer of a property value as one expression, or null.
+function buildPropertyValueExpression (value, input) {
+  const expression = buildNonNullValueExpression(value.code, input)
+  return expression !== null && value.nullable
+    ? `(${input} == null ? JSON_STR_NULL : ${expression})`
+    : expression
+}
+
+function buildNonNullValueExpression (valueCode, input) {
+  if (valueCode === buildPlainStringSerializer(input)) {
+    return `(typeof ${input} === 'string' ? asString(${input}) : ${input} == null ? JSON_STR_EMPTY_STRING : ${input} instanceof Date ? asDateTime(${input}) : ${input} instanceof RegExp ? asString(${input}.source) : asString(${input}.toString()))`
+  }
+  if (valueCode.startsWith('json += ') && !valueCode.includes('\n')) {
+    const expression = valueCode.slice(8)
+    // `a ?? b` binds looser than `+`: keep it whole inside the concatenation
+    return expression.endsWith(' ?? JSON_STR_NULL') ? `(${expression})` : expression
+  }
+  return null
+}
+
+// Appends key and value in one statement when the value is one expression:
+// JavaScriptCore then builds a single rope.
+function buildPropertyAppend (keyPrefix, value, input) {
+  // A boolean and a `null` are one of two or one known texts: write them as one
+  // literal with the key. asBoolean() only looks at the truthiness of the value.
+  if (!value.nullable && value.code === `json += asBoolean(${input})`) {
+    return `json += ${input} ? ${JSON.stringify(JSON.parse(keyPrefix) + 'true')} : ${JSON.stringify(JSON.parse(keyPrefix) + 'false')}`
+  }
+  if (!value.nullable && value.code === 'json += JSON_STR_NULL') {
+    return `json += ${JSON.stringify(JSON.parse(keyPrefix) + 'null')}`
+  }
+  const expression = buildPropertyValueExpression(value, input)
+  if (expression === null) {
+    return `json += ${keyPrefix}
+        ${buildValueStatements(value, input)}`
+  }
+  // the literal of a `const`: key and value are one literal
+  if (expression.startsWith('"')) {
+    return `json += ${JSON.stringify(JSON.parse(keyPrefix) + JSON.parse(expression))}`
+  }
+  return `json = json + ${keyPrefix} + ${expression}`
+}
+
+// The same when the key prefix starts with `{` or `,` depending on a flag: one
+// statement per prefix, each with a literal.
+function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
+  const commaPrefix = JSON.stringify(',' + keyColon)
+  const openPrefix = JSON.stringify('{' + keyColon)
+  const prefix = (text) => `(${commaFlag} ? ${JSON.stringify(',' + keyColon + text)} : ((${commaFlag} = true), ${JSON.stringify('{' + keyColon + text)}))`
+  if (!value.nullable && value.code === `json += asBoolean(${input})`) {
+    return `json += ${input} ? ${prefix('true')} : ${prefix('false')}`
+  }
+  if (!value.nullable && value.code === 'json += JSON_STR_NULL') {
+    return `json += ${prefix('null')}`
+  }
+  const expression = buildPropertyValueExpression(value, input)
+  if (expression === null) {
+    return `json += ${commaFlag} ? ${commaPrefix} : ((${commaFlag} = true), ${openPrefix})
+            ${buildValueStatements(value, input)}`
+  }
+  if (expression.startsWith('"')) {
+    const literal = keyColon + JSON.parse(expression)
+    return `json += ${commaFlag} ? ${JSON.stringify(',' + literal)} : ((${commaFlag} = true), ${JSON.stringify('{' + literal)})`
+  }
+  return `if (${commaFlag}) {
+              json = json + ${commaPrefix} + ${expression}
+            } else {
+              ${commaFlag} = true
+              json = json + ${openPrefix} + ${expression}
+            }`
+}
+
 function buildInnerObject (context, location, objVar, isReturnForm) {
   const schema = location.schema
 
   const propertiesLocation = location.getPropertyLocation('properties')
   const requiredProperties = schema.required || []
+  // Asked twice per comparison of the sort below and again for every
+  // property: `required` is scanned once per property and the answer kept.
+  const requiredByKey = new Map()
+  const isRequiredProperty = (key) => {
+    let required = requiredByKey.get(key)
+    if (required === undefined) {
+      required = requiredProperties.includes(key)
+      requiredByKey.set(key, required)
+    }
+    return required
+  }
 
   // Should serialize required properties first
   const propertiesKeys = Object.keys(schema.properties || {}).sort(
     (key1, key2) => {
-      const required1 = requiredProperties.includes(key1)
-      const required2 = requiredProperties.includes(key2)
+      const required1 = isRequiredProperty(key1)
+      const required2 = isRequiredProperty(key2)
       return required1 === required2 ? 0 : required1 ? -1 : 1
     }
   )
+  const propertiesKeysSet = new Set(propertiesKeys)
 
   let code = ''
 
   for (const key of requiredProperties) {
-    if (!propertiesKeys.includes(key)) {
+    if (!propertiesKeysSet.has(key)) {
       const sanitizedKey = JSON.stringify(key)
       code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
     }
@@ -935,7 +1184,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
   // propertiesKeys is sorted required-first; the guard checks [0] is required because
   // otherwise additionalProperties/patternProperties would emit a stray `{ ,"k":v }`.
-  if (propertiesKeys.length > 0 && requiredProperties.includes(propertiesKeys[0])) {
+  if (propertiesKeys.length > 0 && isRequiredProperty(propertiesKeys[0])) {
     // The first property is required, so it always emits (or throws): fold the
     // object-open brace into its key prefix. Subsequent properties fold the
     // comma into their key prefix the same way, cutting one append per property.
@@ -951,7 +1200,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const sanitizedKey = JSON.stringify(key)
       const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
       const defaultValue = resolvedLocation.schema.default
-      const isRequired = requiredProperties.includes(key)
+      const isRequired = isRequiredProperty(key)
       const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
 
       code += isPlainStringSchema(resolvedLocation.schema)
@@ -963,8 +1212,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
         : `
       const ${value} = ${objVar}[${sanitizedKey}]
       if (${value} !== undefined) {
-        json += ${JSON.stringify(keyPrefix)}
-        ${buildValue(context, resolvedLocation, `${value}`)}
+        ${buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolvedLocation, value), value)}
       }`
 
       if (defaultValue !== undefined) {
@@ -1005,14 +1253,18 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const sanitizedKey = JSON.stringify(key)
       const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
       const defaultValue = propertyLocation.schema.default
-      const isRequired = requiredProperties.includes(key) // Should be false here but good to keep
+      const isRequired = isRequiredProperty(key) // Should be false here but good to keep
       const keyColon = sanitizedKey + ':'
       const prefixExpr = (text) => needsRuntimeComma
         ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
         : JSON.stringify('{' + text)
-      const addProperty = needsRuntimeComma
-        ? `json += addComma_${localUid} ? ${JSON.stringify(',' + keyColon)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + keyColon)})`
-        : `json += ${JSON.stringify('{' + keyColon)}`
+      // buildNonNullValue() may rewrite the schema: only run it when needed.
+      const addProperty = () => {
+        const propertyValue = buildNonNullValue(context, propertyLocation, value)
+        return needsRuntimeComma
+          ? buildOptionalPropertyAppend(`addComma_${localUid}`, keyColon, propertyValue, value)
+          : buildPropertyAppend(JSON.stringify('{' + keyColon), propertyValue, value)
+      }
 
       code += isPlainStringSchema(propertyLocation.schema)
         ? `
@@ -1023,23 +1275,22 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
         : `
           const ${value} = ${objVar}[${sanitizedKey}]
           if (${value} !== undefined) {
-            ${addProperty}
-            ${buildValue(context, propertyLocation, `${value}`)}
+            ${addProperty()}
           }`
 
       if (defaultValue !== undefined) {
-        const defaultValueLiteral = JSON.stringify(sanitizedKey + ':' + JSON.stringify(defaultValue))
+        const defaultProperty = sanitizedKey + ':' + JSON.stringify(defaultValue)
         if (needsRuntimeComma) {
+          // The default is a literal, so the comma or the brace is folded into it
           code += ` else {
-            ${addComma}
-            json += ${defaultValueLiteral}
+            json += addComma_${localUid} ? ${JSON.stringify(',' + defaultProperty)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + defaultProperty)})
           }
           `
         } else {
           // Single optional property with default: `{` is folded into the
           // default literal so the absent branch still opens the object.
           code += ` else {
-            json += ${JSON.stringify('{' + sanitizedKey + ':' + JSON.stringify(defaultValue))}
+            json += ${JSON.stringify('{' + defaultProperty)}
           }
           `
         }
@@ -1095,10 +1346,10 @@ function mergeLocations (context, mergedSchemaId, mergedLocations) {
     mergedSchemas.push(schema)
   }
 
-  const mergedSchema = mergeSchemas(mergedSchemas)
+  const mergedSchema = loadMergeSchemas()(mergedSchemas)
   const mergedLocation = new Location(mergedSchema, mergedSchemaId)
 
-  context.refResolver.addSchema(mergedSchema, mergedSchemaId)
+  getRefResolver(context).addSchema(mergedSchema, mergedSchemaId)
   return mergedLocation
 }
 
@@ -1649,6 +1900,24 @@ function buildMultiTypeSerializer (context, location, input) {
   return code
 }
 
+function buildPlainStringSerializer (input) {
+  return `
+        if (typeof ${input} !== 'string') {
+          if (${input} == null) {
+            json += JSON_STR_EMPTY_STRING
+          } else if (${input} instanceof Date) {
+            json += asDateTime(${input})
+          } else if (${input} instanceof RegExp) {
+            json += asString(${input}.source)
+          } else {
+            json += asString(${input}.toString())
+          }
+        } else {
+          json += asString(${input})
+        }
+        `
+}
+
 function buildSingleTypeSerializer (context, location, input) {
   const schema = location.schema
 
@@ -1665,21 +1934,7 @@ function buildSingleTypeSerializer (context, location, input) {
       } else if (schema.format === 'unsafe') {
         return `json += asUnsafeString(${input})`
       } else {
-        return `
-        if (typeof ${input} !== 'string') {
-          if (${input} == null) {
-            json += JSON_STR_EMPTY_STRING
-          } else if (${input} instanceof Date) {
-            json += asDateTime(${input})
-          } else if (${input} instanceof RegExp) {
-            json += asString(${input}.source)
-          } else {
-            json += asString(${input}.toString())
-          }
-        } else {
-          json += asString(${input})
-        }
-        `
+        return buildPlainStringSerializer(input)
       }
     }
     case 'integer':
@@ -1704,11 +1959,56 @@ function buildSingleTypeSerializer (context, location, input) {
   }
 }
 
+// Finds the locations that are part of a cycle. A subtree walked without
+// consequences (no location of the path stack met, no failed merge) is
+// remembered with its height and skipped the next time, where that height
+// still fits under maxDepth. Nothing is skipped once two locations share a
+// location string.
 function detectRecursiveSchemas (context, location) {
-  const pathStack = new Set()
+  // Per location string: its index in the arrays below
+  const visited = new Map()
+  const visitedLocations = []
+  const visitedOnPath = []
+  const visitedHeights = []
+  const pathStack = []
+  let pathStackHits = 0
+  let unambiguous = true
+
+  // The three below walk the schema(s) under `keyword`, when it holds any, and
+  // return the depth of the deepest location walked (0 when there is none).
+  function traverseSchema (location, schema, keyword, depth) {
+    return typeof schema === 'object' && schema !== null
+      ? traverse(location.getPropertyLocation(keyword), depth)
+      : 0
+  }
+
+  function traverseSchemaArray (location, schemas, keyword, depth) {
+    let deepest = 0
+    if (Array.isArray(schemas)) {
+      const schemasLocation = location.getPropertyLocation(keyword)
+      const schemasLength = schemas.length
+      for (let i = 0; i < schemasLength; i++) {
+        deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(i), depth))
+      }
+    }
+    return deepest
+  }
+
+  function traverseSchemaMap (location, schemas, keyword, depth) {
+    let deepest = 0
+    if (typeof schemas === 'object' && schemas !== null) {
+      const schemasLocation = location.getPropertyLocation(keyword)
+      for (const key in schemas) {
+        deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(key), depth))
+      }
+    }
+    return deepest
+  }
+
+  // Returns the depth of the deepest location walked from this one.
   function traverse (location, depth) {
     const schema = location.schema
-    if (!schema || typeof schema !== 'object') return
+    if (!schema || typeof schema !== 'object') return 0
 
     if (depth > context.maxDepth) {
       throw schemaDepthError(context.maxDepth)
@@ -1718,22 +2018,40 @@ function detectRecursiveSchemas (context, location) {
     const jsonPointer = location.jsonPointer
     const fullPath = `${schemaId}#${jsonPointer}`
 
-    if (pathStack.has(fullPath)) {
+    let index = visited.get(fullPath)
+    if (index === undefined) {
+      index = visitedLocations.length
+      visited.set(fullPath, index)
+      visitedLocations.push(location)
+      visitedOnPath.push(true)
+      visitedHeights.push(-1)
+    } else if (visitedOnPath[index]) {
       // Mark all nodes in the current path that are part of the cycle
-      let inCycle = false
-      for (const p of pathStack) {
-        if (p === fullPath) inCycle = true
-        if (inCycle) context.recursivePaths.add(p)
+      const pathStackLength = pathStack.length
+      for (let i = pathStack.indexOf(fullPath); i < pathStackLength; i++) {
+        context.recursivePaths.add(pathStack[i])
       }
-      context.recursivePaths.add(fullPath)
-      return
+      pathStackHits++
+      return depth
+    } else {
+      const known = visitedLocations[index]
+      unambiguous = unambiguous && known.schema === schema && known.schemaId === schemaId
+      const height = visitedHeights[index]
+      if (unambiguous && height !== -1 && depth + height <= context.maxDepth) {
+        return depth + height
+      }
+      visitedOnPath[index] = true
     }
-    pathStack.add(fullPath)
+
+    const pathStackHitsBefore = pathStackHits
+    const unmemoizedMergesBefore = context.unmemoizedMerges
+    let deepest = depth
+    pathStack.push(fullPath)
 
     if (schema.$ref) {
       try {
         const res = resolveRef(context, location)
-        traverse(res, depth)
+        deepest = Math.max(deepest, traverse(res, depth))
       } catch (err) {
         if (!err.message.startsWith('Cannot find reference')) throw err
         // Validation will handle missing refs later
@@ -1742,55 +2060,51 @@ function detectRecursiveSchemas (context, location) {
 
     const nestedDepth = depth + 1
 
-    for (const keyword of singleSchemaKeywords) {
-      if (typeof schema[keyword] === 'object' && schema[keyword] !== null) {
-        traverse(location.getPropertyLocation(keyword), nestedDepth)
-      }
-    }
-
-    for (const keyword of arraySchemaKeywords) {
-      const schemas = schema[keyword]
-      if (Array.isArray(schemas)) {
-        const schemasLocation = location.getPropertyLocation(keyword)
-        const schemasLength = schemas.length
-        for (let i = 0; i < schemasLength; i++) {
-          traverse(schemasLocation.getPropertyLocation(i), nestedDepth)
-        }
-      }
-    }
+    deepest = Math.max(
+      deepest,
+      traverseSchema(location, schema.additionalItems, 'additionalItems', nestedDepth),
+      traverseSchema(location, schema.additionalProperties, 'additionalProperties', nestedDepth),
+      traverseSchema(location, schema.contains, 'contains', nestedDepth),
+      traverseSchema(location, schema.else, 'else', nestedDepth),
+      traverseSchema(location, schema.if, 'if', nestedDepth),
+      traverseSchema(location, schema.not, 'not', nestedDepth),
+      traverseSchema(location, schema.propertyNames, 'propertyNames', nestedDepth),
+      traverseSchema(location, schema.then, 'then', nestedDepth),
+      traverseSchemaArray(location, schema.allOf, 'allOf', nestedDepth),
+      traverseSchemaArray(location, schema.anyOf, 'anyOf', nestedDepth),
+      traverseSchemaArray(location, schema.oneOf, 'oneOf', nestedDepth)
+    )
 
     const items = schema.items
     if (Array.isArray(items)) {
-      const itemsLocation = location.getPropertyLocation('items')
-      const itemsLength = items.length
-      for (let i = 0; i < itemsLength; i++) {
-        traverse(itemsLocation.getPropertyLocation(i), nestedDepth)
-      }
-    } else if (typeof items === 'object' && items !== null) {
-      traverse(location.getPropertyLocation('items'), nestedDepth)
+      deepest = Math.max(deepest, traverseSchemaArray(location, items, 'items', nestedDepth))
+    } else {
+      deepest = Math.max(deepest, traverseSchema(location, items, 'items', nestedDepth))
     }
 
-    for (const keyword of objectSchemaKeywords) {
-      const schemas = schema[keyword]
-      if (typeof schemas === 'object' && schemas !== null) {
-        const schemasLocation = location.getPropertyLocation(keyword)
-        for (const key in schemas) {
-          traverse(schemasLocation.getPropertyLocation(key), nestedDepth)
-        }
-      }
-    }
+    deepest = Math.max(
+      deepest,
+      traverseSchemaMap(location, schema.definitions, 'definitions', nestedDepth),
+      traverseSchemaMap(location, schema.patternProperties, 'patternProperties', nestedDepth),
+      traverseSchemaMap(location, schema.properties, 'properties', nestedDepth)
+    )
 
     const dependencies = schema.dependencies
     if (typeof dependencies === 'object' && dependencies !== null) {
       const dependenciesLocation = location.getPropertyLocation('dependencies')
       for (const key in dependencies) {
         if (!Array.isArray(dependencies[key])) {
-          traverse(dependenciesLocation.getPropertyLocation(key), nestedDepth)
+          deepest = Math.max(deepest, traverse(dependenciesLocation.getPropertyLocation(key), nestedDepth))
         }
       }
     }
 
-    pathStack.delete(fullPath)
+    pathStack.pop()
+    visitedOnPath[index] = false
+    if (pathStackHits === pathStackHitsBefore && context.unmemoizedMerges === unmemoizedMergesBefore) {
+      visitedHeights[index] = deepest - depth
+    }
+    return deepest
   }
   traverse(location, 0)
 }
@@ -1882,6 +2196,12 @@ function buildOneOf (context, location, input) {
 
   let code = ''
 
+  const branchesTypes = new Array(oneOfs.length)
+  for (let index = 0; index < oneOfs.length; index++) {
+    branchesTypes[index] = getBranchTypes(context, oneOfs[index])
+  }
+  const sameTypes = haveSameBranchTypes(branchesTypes)
+
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
     const optionLocation = oneOfsLocation.getPropertyLocation(index)
     const optionSchema = optionLocation.schema
@@ -1932,7 +2252,7 @@ function buildOneOf (context, location, input) {
     }
 
     code += `
-      ${index === 0 ? 'if' : 'else if'}(${buildBranchValidation(context, optionLocation, input)}) {
+      ${index === 0 ? 'if' : 'else if'}(${buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes)}) {
         ${nestedResult}
       }
     `
@@ -2019,10 +2339,29 @@ function buildIfThenElse (context, location, input) {
 }
 
 function buildValue (context, location, input) {
+  return buildValueStatements(buildNonNullValue(context, location, input), input)
+}
+
+// The statements that serialize a value, null included, from buildNonNullValue()
+function buildValueStatements (value, input) {
+  return value.nullable
+    ? `
+      if (${input} == null) {
+        json += JSON_STR_NULL
+      } else {
+    ${value.code}
+      }
+    `
+    : value.code
+}
+
+// The serializer of a value as `code`. With `nullable` it is the serializer
+// of a value that is not null, and null is left to the caller.
+function buildNonNullValue (context, location, input) {
   let schema = location.schema
 
   if (typeof schema === 'boolean') {
-    return `json += JSON.stringify(${input}) ?? JSON_STR_NULL`
+    return { nullable: false, code: `json += JSON.stringify(${input}) ?? JSON_STR_NULL` }
   }
 
   if (schema.$ref) {
@@ -2031,15 +2370,15 @@ function buildValue (context, location, input) {
   }
 
   if (schema.allOf) {
-    return buildAllOf(context, location, input)
+    return { nullable: false, code: buildAllOf(context, location, input) }
   }
 
   if (schema.anyOf || schema.oneOf) {
-    return buildOneOf(context, location, input)
+    return { nullable: false, code: buildOneOf(context, location, input) }
   }
 
   if (schema.if && (schema.then || schema.else)) {
-    return buildIfThenElse(context, location, input)
+    return { nullable: false, code: buildIfThenElse(context, location, input) }
   }
 
   if (schema.type === undefined) {
@@ -2049,33 +2388,18 @@ function buildValue (context, location, input) {
     }
   }
 
-  let code = ''
-
   const type = schema.type
-  const nullable = schema.nullable === true
-  if (nullable) {
-    code += `
-      if (${input} == null) {
-        json += JSON_STR_NULL
-      } else {
-    `
-  }
+  let code
 
   if (schema.const !== undefined) {
-    code += buildConstSerializer(location, input)
+    code = buildConstSerializer(location, input)
   } else if (Array.isArray(type)) {
-    code += buildMultiTypeSerializer(context, location, input)
+    code = buildMultiTypeSerializer(context, location, input)
   } else {
-    code += buildSingleTypeSerializer(context, location, input)
+    code = buildSingleTypeSerializer(context, location, input)
   }
 
-  if (nullable) {
-    code += `
-      }
-    `
-  }
-
-  return code
+  return { nullable: schema.nullable === true, code }
 }
 
 module.exports = build
