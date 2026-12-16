@@ -2618,3 +2618,72 @@ test('ref external - $ref without a fragment seen only by Ajv', (t) => {
   t.assert.equal(stringify({ kind: 'x' }), '{"kind":"x"}')
   t.assert.equal(stringify({ other: 3 }), '{"other":3}')
 })
+
+test('ref internal - $id anywhere fails or builds as when registered in a RefResolver', (t) => {
+  // build() registers a schema in its RefResolver up front only when the
+  // schema has an $id somewhere: compare with registering it directly.
+  const { RefResolver } = require('json-schema-ref-resolver')
+
+  const S = { type: 'string' }
+  const schemas = [
+    { type: 'object', properties: { a: { $id: 'x', type: 'string' }, b: { $id: 'x', type: 'integer' } } },
+    { type: 'object', properties: { a: { $id: 'x', type: 'string' }, b: { $id: 'x', type: 'string' } } },
+    { type: 'object', properties: { a: { $id: '#x', type: 'string' }, b: { $id: '#x', type: 'integer' } } },
+    { type: 'object', properties: { a: { $id: 'x', type: 'string' }, b: { $id: 'y', type: 'integer' } } },
+    { $id: 'root', type: 'object', properties: { a: { $id: 'root', type: 'string' } } },
+    { $id: '#root', type: 'object', properties: { a: { $id: '#root', type: 'string' } } },
+    { type: 'object', examples: [{ $id: 'x' }], properties: { a: { $id: 'x', type: 'string' } } },
+    { type: 'object', properties: { a: { type: 'object', default: { $id: 'x' } }, b: { $id: 'x', type: 'string' } } },
+    { type: 'object', properties: { a: { const: { $id: 'x', type: 'integer' } }, b: { $id: 'x', type: 'string' } } },
+    { type: 'array', items: [{ $id: 'x', type: 'string' }, { $id: 'x', type: 'integer' }] },
+    { type: 'object', examples: [{ $id: 'x' }, { $id: 'x', a: 1 }] },
+    { type: 'object', properties: { a: { enum: [{ $id: '#x' }, { $id: '#x', a: 1 }] } } },
+    { type: 'object', properties: { a: { $id: 'x', type: 'string' }, b: S } }
+  ]
+
+  t.plan(schemas.length)
+  for (const schema of schemas) {
+    let expected = null
+    try {
+      new RefResolver().addSchema(clone(schema), schema.$id || '__root')
+    } catch (err) {
+      expected = err.message
+    }
+    let actual = null
+    try {
+      build(clone(schema))
+    } catch (err) {
+      // an anchor error names the root schema by its generated id
+      actual = err.message.replace(/__fjs_root_\d+/, '__root')
+    }
+    t.assert.equal(actual, expected, JSON.stringify(schema))
+  }
+})
+
+test('ref internal - a shared definition with a $ref that cannot be merged takes a merged id per $ref', (t) => {
+  t.plan(1)
+  // Each try to merge `bad` takes a merged schema id, also when it fails, and
+  // the ids taken show in the generated code of later merges: walking `bad`
+  // once for both $refs must not take fewer ids than walking it per $ref.
+  const options = {
+    mode: 'standalone',
+    schema: {
+      ext: {
+        $id: 'ext',
+        definitions: {
+          str: { type: 'string' },
+          bad: { type: 'object', properties: { v: { $ref: 'ext#/definitions/str', type: 'integer' } } }
+        }
+      }
+    }
+  }
+  // The id of a merge built right after: the ids taken in between
+  const nextMergedId = () => {
+    const code = build({ definitions: { a: { type: 'object' } }, $ref: '#/definitions/a', properties: { b: { type: 'string' } } }, { mode: 'standalone' })
+    return Number(code.match(/__fjs_merged_(\d+)/)[1])
+  }
+  const before = nextMergedId()
+  build({ type: 'object', properties: { p: { $ref: 'ext#/definitions/bad' }, q: { $ref: 'ext#/definitions/bad' } } }, options)
+  // the count taken when the definition was walked again for every $ref
+  t.assert.equal(nextMergedId() - before, 6)
+})
