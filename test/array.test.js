@@ -806,6 +806,22 @@ test('string array passes items to JSON.stringify with largeArraySize 0', (t) =>
   t.assert.equal(defaultSize([1, 2]), '["1","2"]')
 })
 
+test('largeArraySize null is treated as not set', (t) => {
+  t.plan(2)
+
+  const schema = {
+    type: 'array',
+    items: { type: 'string' }
+  }
+  // null is accepted and ignored, so the default (20000) applies and a
+  // small array still has its items coerced to strings.
+  const withNull = build(schema, { largeArrayMechanism: 'json-stringify', largeArraySize: null })
+  t.assert.equal(withNull([1, 2]), '["1","2"]')
+
+  const absent = build(schema, { largeArrayMechanism: 'json-stringify' })
+  t.assert.equal(withNull([1, 2]), absent([1, 2]))
+})
+
 // Large number/integer arrays are copied and handed to JSON.stringify. The
 // first element that is not already the right type switches to the per-item
 // loop from that index on. 3e5 elements is the largest fast-path cutoff on
