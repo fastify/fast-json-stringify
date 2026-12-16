@@ -440,6 +440,33 @@ test('array items is a list of schema with nullable items', (t) => {
   t.assert.equal(ajv.validate({ type: 'array', items }, JSON.parse(inlined(input))), true)
 })
 
+test('array items is a list of schema with items that have no type', (t) => {
+  t.plan(6)
+
+  const items = [
+    { anyOf: [{ type: 'string' }, { type: 'number' }] },
+    { oneOf: [{ type: 'boolean' }, { type: 'null' }] },
+    { const: 'a' },
+    { enum: ['b', 'c'] },
+    {}
+  ]
+  const input = ['x', true, 'a', 'c', { z: 1 }]
+  const expected = '["x",true,"a","c",{"z":1}]'
+
+  const inlined = build({ type: 'array', items })
+  t.assert.equal(inlined(input), expected)
+  t.assert.equal(inlined([1, null]), '[1,null]')
+
+  const withId = build({ $id: 'untyped-tuple', type: 'array', items })
+  t.assert.equal(withId(input), expected)
+  t.assert.equal(withId([1, null]), '[1,null]')
+
+  t.assert.throws(() => inlined([{}]), /does not match schema definition/)
+
+  const ajv = new Ajv({ allErrors: true, strict: false })
+  t.assert.equal(ajv.validate({ type: 'array', items }, JSON.parse(inlined(input))), true)
+})
+
 test('array items is a list of schema and additionalItems is a schema', (t) => {
   t.plan(1)
 
