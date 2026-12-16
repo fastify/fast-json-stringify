@@ -1815,6 +1815,20 @@ function generateFuncName (context) {
   return 'anonymous' + context.functionsCounter++
 }
 
+// number and boolean branches of a multi-type schema: the common value is
+// written without calling the helper (faster on JavaScriptCore).
+// A finite number is written inline only on Bun: V8 gains nothing from it and
+// pays the extra test on NaN and Infinity. Bun also reports a
+// process.versions.v8, so it is detected by process.versions.bun.
+const MULTI_TYPE_NUMBER = [
+  'asNumber(#)',
+  "Number.isFinite(#) ? '' + # : asNumber(#)"
+][Number(process.versions.bun !== undefined)]
+const MULTI_TYPE_SCALARS = {
+  number: (input) => `json += ${MULTI_TYPE_NUMBER.replaceAll('#', input)}`,
+  boolean: (input) => `json += ${input} === true ? 'true' : 'false'`
+}
+
 function buildMultiTypeSerializer (context, location, input) {
   const schema = location.schema
   const types = [...schema.type].sort(t1 => t1 === 'null' ? -1 : 1)
@@ -1882,7 +1896,7 @@ function buildMultiTypeSerializer (context, location, input) {
       default: {
         code += `
           ${statement}(typeof ${input} === "${type}" || ${input} == null) {
-            ${nestedResult}
+            ${MULTI_TYPE_SCALARS[type](input)}
           }
         `
         break
