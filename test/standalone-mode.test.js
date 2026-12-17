@@ -4,6 +4,7 @@ const { test, after } = require('node:test')
 const fjs = require('..')
 const fs = require('fs')
 const path = require('path')
+const url = require('node:url')
 
 function build (opts, schema) {
   return fjs(schema || {
@@ -121,6 +122,61 @@ test('test ajv schema', async (t) => {
       value: 'foo'
     }]
   }))
+})
+
+test('standalone mode emits ESM syntax when ajv.code.esm is enabled', async (t) => {
+  t.plan(6)
+
+  after(async () => {
+    await fs.promises.rm(destination, { force: true })
+  })
+
+  const code = build({ mode: 'standalone', ajv: { code: { esm: true } } })
+  t.assert.ok(typeof code === 'string')
+  t.assert.ok(code.includes("import Serializer from 'fast-json-stringify/lib/serializer.js'"))
+  t.assert.ok(code.includes('export default'))
+  t.assert.equal(code.includes('require('), false, 'no CJS require')
+  t.assert.equal(code.includes('module.exports'), false, 'no CJS module.exports')
+
+  const destination = path.resolve(tmpDir, 'standalone-esm.mjs')
+  await fs.promises.writeFile(destination, code)
+  const { default: stringify } = await import(url.pathToFileURL(destination).href)
+  t.assert.equal(stringify({ firstName: 'Foo', surname: 'bar' }),
+    JSON.stringify({ firstName: 'Foo' }), 'surname evicted')
+})
+
+test('standalone ESM output imports the ajv validator', async (t) => {
+  t.plan(4)
+
+  after(async () => {
+    await fs.promises.rm(destination, { force: true })
+  })
+
+  const code = build({ mode: 'standalone', ajv: { code: { esm: true } } }, {
+    type: 'object',
+    if: {
+      type: 'object',
+      properties: { kind: { type: 'string', const: 'foo' } }
+    },
+    then: {
+      type: 'object',
+      properties: { kind: { type: 'string' }, foo: { type: 'string' } }
+    },
+    else: {
+      type: 'object',
+      properties: { kind: { type: 'string' }, bar: { type: 'string' } }
+    }
+  })
+  t.assert.ok(code.includes("import Validator from 'fast-json-stringify/lib/validator.js'"))
+  t.assert.equal(code.includes('require('), false, 'no CJS require even with a validator')
+
+  const destination = path.resolve(tmpDir, 'standalone-esm-ajv.mjs')
+  await fs.promises.writeFile(destination, code)
+  const { default: stringify } = await import(url.pathToFileURL(destination).href)
+  t.assert.equal(stringify({ kind: 'foo', foo: 'FOO', bar: 'BAR' }),
+    JSON.stringify({ kind: 'foo', foo: 'FOO' }), 'then branch serialized')
+  t.assert.equal(stringify({ kind: 'other', foo: 'FOO', bar: 'BAR' }),
+    JSON.stringify({ kind: 'other', bar: 'BAR' }), 'else branch serialized')
 })
 
 test('no need to keep external schemas once compiled', async (t) => {
@@ -264,13 +320,84 @@ test('inline validators with if/then/else', async (t) => {
     code: { source: false, esm: true, lines: true }
   })
 
-  const destination = path.resolve(tmpDir, 'standalone-inline-if.js')
+  const destination = path.resolve(tmpDir, 'standalone-inline-if.mjs')
 
   await fs.promises.writeFile(destination, code)
-  const stringify = require(destination)
+  // ajv.code.esm makes the outer standalone module ESM, including when
+  // validators are inlined. This schema does not pull in an Ajv runtime helper.
+  const { default: stringify } = await import(url.pathToFileURL(destination).href)
 
   t.assert.equal(stringify({ kind: 'foo', foo: 'FOO', bar: 42 }), '{"kind":"foo","foo":"FOO"}')
   t.assert.equal(stringify({ kind: 'bar', foo: 'FOO', bar: 42 }), '{"kind":"bar","bar":42}')
+})
+
+test('inline validators hoist ajv runtime requires when ajv.code.esm is enabled', async (t) => {
+  t.plan(10)
+
+  after(async () => {
+    await fs.promises.rm(destination, { force: true })
+    await fs.promises.rm(cjsDestination, { force: true })
+  })
+
+  // Reviewed in https://github.com/fastify/fast-json-stringify/pull/872
+  // maxLength, format, and const-object each make Ajv emit a runtime require.
+  const schema = {
+    type: 'object',
+    properties: {
+      v: {
+        anyOf: [
+          { type: 'string', maxLength: 3 },
+          { type: 'integer' }
+        ]
+      },
+      when: {
+        anyOf: [
+          { type: 'string', format: 'date-time' },
+          { type: 'integer' }
+        ]
+      },
+      tag: {
+        anyOf: [
+          { const: { a: 1 } },
+          { type: 'integer' }
+        ]
+      }
+    }
+  }
+  const code = fjs(schema, {
+    mode: 'standalone',
+    inlineValidators: true,
+    ajv: { code: { esm: true } }
+  })
+
+  t.assert.equal(code.includes('require('), false, 'no CJS require')
+  t.assert.match(code, /import __ajvImport\d+ from 'ajv\/dist\/runtime\/ucs2length\.js'/)
+  t.assert.match(code, /import __ajvImport\d+ from 'ajv-formats\/dist\/formats\.js'/)
+  t.assert.match(code, /import __ajvImport\d+ from 'ajv\/dist\/runtime\/equal\.js'/)
+
+  const cjs = fjs(schema, { mode: 'standalone', inlineValidators: true })
+  t.assert.match(cjs, /require\("ajv\/dist\/runtime\/ucs2length"\)\.default/)
+  t.assert.equal(cjs.includes('import '), false, 'CommonJS output stays CommonJS')
+
+  const destination = path.resolve(tmpDir, 'standalone-inline-esm-helpers.mjs')
+  const cjsDestination = path.resolve(tmpDir, 'standalone-inline-esm-helpers.cjs')
+  await fs.promises.writeFile(destination, code)
+  await fs.promises.writeFile(cjsDestination, cjs)
+
+  const { default: stringify } = await import(url.pathToFileURL(destination).href)
+  const stringifyCjs = require(cjsDestination)
+  const valid = { v: 'abc', when: '2020-01-02T03:04:05.000Z', tag: { a: 1 } }
+  const expected = JSON.stringify(valid)
+  t.assert.equal(stringify(valid), expected)
+  t.assert.equal(stringifyCjs(valid), expected)
+  t.assert.throws(
+    () => stringify({ v: 'abcd', when: '2020-01-02T03:04:05.000Z', tag: { a: 1 } }),
+    /does not match schema definition/
+  )
+  t.assert.throws(
+    () => stringify({ v: 'abc', when: 'not-a-date', tag: { a: 2 } }),
+    /does not match schema definition/
+  )
 })
 
 test('inline validators with external oneOf refs and toJSON values', async (t) => {

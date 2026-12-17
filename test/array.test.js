@@ -440,6 +440,33 @@ test('array items is a list of schema with nullable items', (t) => {
   t.assert.equal(ajv.validate({ type: 'array', items }, JSON.parse(inlined(input))), true)
 })
 
+test('array items is a list of schema with items that have no type', (t) => {
+  t.plan(6)
+
+  const items = [
+    { anyOf: [{ type: 'string' }, { type: 'number' }] },
+    { oneOf: [{ type: 'boolean' }, { type: 'null' }] },
+    { const: 'a' },
+    { enum: ['b', 'c'] },
+    {}
+  ]
+  const input = ['x', true, 'a', 'c', { z: 1 }]
+  const expected = '["x",true,"a","c",{"z":1}]'
+
+  const inlined = build({ type: 'array', items })
+  t.assert.equal(inlined(input), expected)
+  t.assert.equal(inlined([1, null]), '[1,null]')
+
+  const withId = build({ $id: 'untyped-tuple', type: 'array', items })
+  t.assert.equal(withId(input), expected)
+  t.assert.equal(withId([1, null]), '[1,null]')
+
+  t.assert.throws(() => inlined([{}]), /does not match schema definition/)
+
+  const ajv = new Ajv({ allErrors: true, strict: false })
+  t.assert.equal(ajv.validate({ type: 'array', items }, JSON.parse(inlined(input))), true)
+})
+
 test('array items is a list of schema and additionalItems is a schema', (t) => {
   t.plan(1)
 
@@ -782,6 +809,44 @@ test('string array coerces a non-string item', (t) => {
     stringify([1, 'a', null, date, /re/]),
     '["1","a","","2020-01-02T03:04:05.006Z","re"]'
   )
+})
+
+test('string array passes items to JSON.stringify with largeArraySize 0', (t) => {
+  t.plan(3)
+
+  const schema = {
+    type: 'array',
+    items: { type: 'string' }
+  }
+  // largeArraySize: 0 marks every array as large, so non-conforming items
+  // are handed straight to JSON.stringify instead of being coerced.
+  const zero = build(schema, { largeArrayMechanism: 'json-stringify', largeArraySize: 0 })
+  t.assert.equal(zero([1, 2]), '[1,2]')
+
+  // The string form already worked and must keep working.
+  const zeroString = build(schema, { largeArrayMechanism: 'json-stringify', largeArraySize: '0' })
+  t.assert.equal(zeroString([1, 2]), '[1,2]')
+
+  // Omitting largeArraySize keeps the default (20000), so a small array
+  // is still below the threshold and items are coerced to strings.
+  const defaultSize = build(schema, { largeArrayMechanism: 'json-stringify' })
+  t.assert.equal(defaultSize([1, 2]), '["1","2"]')
+})
+
+test('largeArraySize null is treated as not set', (t) => {
+  t.plan(2)
+
+  const schema = {
+    type: 'array',
+    items: { type: 'string' }
+  }
+  // null is accepted and ignored, so the default (20000) applies and a
+  // small array still has its items coerced to strings.
+  const withNull = build(schema, { largeArrayMechanism: 'json-stringify', largeArraySize: null })
+  t.assert.equal(withNull([1, 2]), '["1","2"]')
+
+  const absent = build(schema, { largeArrayMechanism: 'json-stringify' })
+  t.assert.equal(withNull([1, 2]), absent([1, 2]))
 })
 
 // Large number/integer arrays are copied and handed to JSON.stringify. The

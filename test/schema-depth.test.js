@@ -237,3 +237,68 @@ test('rejects circular object graphs before schema validation', (t) => {
     { message: 'schema contains a circular object reference; use $ref instead' }
   )
 })
+
+test('object walk accepts shared objects and rejects only cycles on the path', (t) => {
+  const shared = { type: 'string' }
+  const dag = {
+    type: 'object',
+    properties: { a: shared, b: shared, c: { anyOf: [shared, { not: shared }] } }
+  }
+  t.assert.equal(build(dag)({ a: 'x', b: 'y', c: 'z' }), '{"a":"x","b":"y","c":"z"}')
+
+  const viaArray = { type: 'object', properties: {} }
+  viaArray.properties.list = { type: 'array', items: [{ anyOf: [viaArray] }] }
+  t.assert.throws(
+    () => build({ type: 'string' }, { schema: { s: viaArray } }),
+    { message: 'schema contains a circular object reference; use $ref instead' }
+  )
+
+  t.assert.throws(
+    () => build({ type: 'string' }, { schema: { s: { a: { b: { c: {} } } } }, maxDepth: 1 }),
+    { message: '"s" schema exceeds maximum depth of 1' }
+  )
+
+  const fn = function () {}
+  fn.self = fn
+  fn.nested = { a: { b: {} } }
+  t.assert.throws(() => build(fn), { message: 'schema is invalid: data must be object,boolean' })
+  t.assert.throws(() => build(fn, { maxDepth: 0 }), { message: 'schema is invalid: data must be object,boolean' })
+  t.assert.throws(
+    () => build({ type: 'string' }, { schema: { s: fn } }),
+    { message: '"s" schema is invalid: data must be object,boolean' }
+  )
+})
+
+test('a definition shared by several references counts the depth of each one', (t) => {
+  // A definition reached through several $refs is walked once and its height
+  // reused: compare with the same schema where every $ref has its own copy.
+  const leaf = () => ({
+    type: 'object',
+    properties: { a: { type: 'object', properties: { b: { type: 'string' } } } }
+  })
+  const deep = (ref) => ({
+    type: 'object',
+    properties: { c: { type: 'object', properties: { d: { $ref: ref } } } }
+  })
+  const shapes = [
+    (ref1, ref2) => ({ type: 'object', properties: { x: { $ref: ref1 }, y: deep(ref2) } }),
+    (ref1, ref2) => ({ type: 'object', properties: { y: deep(ref1), x: { $ref: ref2 } } }),
+    (ref1, ref2) => ({ type: 'array', items: [{ $ref: ref1 }, { anyOf: [deep(ref2)] }] })
+  ]
+  const run = (schema, maxDepth) => {
+    try {
+      return build(schema, { maxDepth })({ x: { a: { b: 'v' } }, y: { c: { d: { a: { b: 'w' } } } } })
+    } catch (err) {
+      return err.message
+    }
+  }
+
+  t.plan(shapes.length * 10)
+  for (const shape of shapes) {
+    for (let maxDepth = 1; maxDepth <= 10; maxDepth++) {
+      const shared = { definitions: { leaf: leaf() }, ...shape('#/definitions/leaf', '#/definitions/leaf') }
+      const copies = { definitions: { leaf1: leaf(), leaf2: leaf() }, ...shape('#/definitions/leaf1', '#/definitions/leaf2') }
+      t.assert.equal(run(shared, maxDepth), run(copies, maxDepth), `maxDepth ${maxDepth}`)
+    }
+  }
+})
