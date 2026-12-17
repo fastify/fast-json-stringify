@@ -75,9 +75,9 @@
   },
   "dependencies": {
     "@fastify/merge-json-schemas": "^1.0.0",
-    "ajv": "^8.12.0",
+    "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
-    "fast-uri": "^4.0.0",
+    "fast-uri": "^4.2.4",
     "json-schema-ref-resolver": "^4.0.0",
     "rfdc": "^1.2.0"
   },
