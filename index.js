@@ -613,7 +613,10 @@ function canMatchLaterWithout (branches, branchesTypes, index, property) {
 function buildRequiredTest (branches, branchesTypes, index, input) {
   const required = branches[index].required
   const types = branchesTypes[index]
-  if (!Array.isArray(required) || types.size !== 1 || !types.has('object')) return ''
+  // Avoid repeating successful validator reads on wide schemas or when
+  // only one other object can match. Keep JavaScriptCore on Ajv.
+  if (process.versions.bun || branches.length < 3 ||
+    !Array.isArray(required) || required.length > 2 || types.size !== 1 || !types.has('object')) return ''
 
   let requiredTest = ''
   for (let i = 0; i < required.length; i++) {
