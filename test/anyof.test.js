@@ -1184,3 +1184,23 @@ test('anyOf/oneOf array item tests select the same branch as the Ajv validators'
 
   t.assert.equal(compared, schemas.length * values.length)
 })
+
+test('unions with a general array branch keep validator dispatch after a late item mismatch', t => {
+  const schema = {
+    anyOf: [
+      { type: 'array', items: { type: 'integer' } },
+      { type: 'array', items: { type: 'boolean' } },
+      { type: 'array' }
+    ]
+  }
+  const values = Array.from({ length: 100 }, (_, i) => i)
+  values[99] = 'x'
+  for (const objectMechanism of ['native', 'default']) {
+    for (const anyOf of [schema.anyOf, [schema.anyOf[0], schema.anyOf[2]]]) {
+      const stringify = build({ anyOf }, { objectMechanism })
+      t.assert.equal(stringify(values), JSON.stringify(values))
+      const { code } = build({ anyOf }, { objectMechanism, mode: 'debug' })
+      t.assert.doesNotMatch(code, /function \w+_array \(array\)/)
+    }
+  }
+})

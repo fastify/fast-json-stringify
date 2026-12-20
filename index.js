@@ -630,12 +630,11 @@ function addArrayTest (context, validatorName, type) {
 // that is cheap, before calling its validator: a failed validation allocates an
 // error. A branch with only `type`, or an array with only a
 // primitive item type, needs no validator call.
-function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
+function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes, inlineArrays) {
   const schema = location.schema
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
-  // JavaScriptCore handles these small unions faster through Ajv.
-  const itemsType = !process.versions.bun && branchTypes !== null ? getPrimitiveItemsType(schema) : null
+  const itemsType = inlineArrays ? getPrimitiveItemsType(schema) : null
   if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck && itemsType === null)) {
     return buildBranchValidation(context, location, input)
   }
@@ -2526,6 +2525,11 @@ function buildOneOf (context, location, input) {
   const sameTypes = haveSameBranchTypes(branchesTypes)
   const branches = new Array(oneOfs.length)
   let lastObjectBranch = -1
+  // A late mismatch can cost a full scan before a general array branch
+  // accepts the input. Keep those unions and Bun on the Ajv path.
+  const inlineArrays = !process.versions.bun && branchesTypes.every((types, index) => {
+    return types !== null && (!types.has('array') || getPrimitiveItemsType(oneOfs[index]) !== null)
+  })
 
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
     const optionLocation = oneOfsLocation.getPropertyLocation(index)
@@ -2583,7 +2587,7 @@ function buildOneOf (context, location, input) {
 
     branches[index] = {
       stringBranch,
-      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes),
+      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes, inlineArrays),
       nestedResult
     }
   }
