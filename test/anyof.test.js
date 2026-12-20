@@ -1173,3 +1173,40 @@ test('anyOf/oneOf branches with only `required` select the same branch as the Aj
     }
   }
 })
+
+test('anyOf/oneOf branches with only `enum` select the same branch as the Ajv validators', (t) => {
+  const numbers = (length) => Array.from({ length }, (_, i) => i)
+  const enums = [
+    ['x'], ['x', 'y', 1, null], [false, 0], [''], [1.5, -1, 1e21], ['it\'s "c"\n\u2028'],
+    // not inlined: a value that is not a primitive, and as many values as Ajv loops over
+    [{ a: 1 }, 'x'], [[1], 1], numbers(199), numbers(200)
+  ]
+  const values = [
+    'x', 'y', 'z', '', '1', 'it\'s "c"\n\u2028', 0, -0, 1, -1, 1.5, 1e21, 198, 199, 200, NaN, Infinity,
+    true, false, null, undefined, 10n, {}, { a: 1 }, [], [1], ['x'],
+    new Date(0), Object('x'), Object(1), { toJSON: () => 'x' }, () => {}, Symbol('symbol')
+  ]
+
+  const run = (stringify, value) => {
+    try {
+      return stringify(value)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      return `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+  }
+
+  for (const keyword of ['anyOf', 'oneOf']) {
+    for (const list of enums) {
+      for (const others of [[], [{ type: 'array', items: { type: 'string' } }], [{ enum: ['z', 200, true] }]]) {
+        const schema = { [keyword]: [{ enum: list }, ...others] }
+        const inlined = build(schema)
+        // Custom Ajv options turn the inline test off: every branch calls its validator.
+        const validators = build(schema, { ajv: {} })
+        for (const value of values) {
+          t.assert.equal(run(inlined, value), run(validators, value), `${JSON.stringify(schema)} with ${String(value)}`)
+        }
+      }
+    }
+  }
+})
