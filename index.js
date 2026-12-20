@@ -594,11 +594,38 @@ function isTypeOnlyBranch (schema) {
   return true
 }
 
+// The test Ajv generates for a branch whose only keyword is `required`, or null
+// for any other branch. Only with the default Ajv options.
+function buildRequiredOnlyTest (context, schema, input) {
+  const required = schema.required
+  if (
+    context.options.ajv !== undefined ||
+    !Array.isArray(required) ||
+    required.length === 0 ||
+    Object.keys(schema).length !== 1
+  ) return null
+
+  let present = ''
+  for (let i = 0; i < required.length; i++) {
+    if (i !== 0) present += ' && '
+    present += `${input}[${JSON.stringify(required[i])}] !== undefined`
+  }
+  // `required` accepts every value that is not an object
+  return `(!${AJV_TYPE_TESTS.object(input)} || (${present}))`
+}
+
 // Tests the type of an anyOf/oneOf branch, and the format of a string where
 // that is cheap, before calling its validator: a failed validation allocates an
 // error. A branch with only `type` needs no validator call.
 function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
   const schema = location.schema
+  const requiredOnlyTest = buildRequiredOnlyTest(context, schema, input)
+  if (requiredOnlyTest !== null) {
+    const schemaRef = getValidatorSchemaRef(context, location)
+    context.validatorSchemaRefs.add(schemaRef)
+    return `${buildValidator(getValidatorName(context, schemaRef), schemaRef)} && ${requiredOnlyTest}`
+  }
+
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
   if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
