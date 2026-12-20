@@ -1223,3 +1223,14 @@ test('anyOf/oneOf $ref branches select the same branch as the Ajv validators', (
     }
   }
 })
+
+test('multi-way referenced objects still validate in order before a scalar', t => {
+  const object = key => ({ type: 'object', required: [key], properties: { [key]: { type: 'integer' } } })
+  const stringify = build({
+    definitions: { left: object('a'), right: object('b') },
+    anyOf: [{ $ref: '#/definitions/left' }, { $ref: '#/definitions/right' }, { type: 'string' }]
+  })
+  t.assert.equal(stringify({ a: 1, b: 2 }), '{"a":1}')
+  t.assert.equal(stringify({ b: 2 }), '{"b":2}')
+  t.assert.equal(stringify('ok'), '"ok"')
+})

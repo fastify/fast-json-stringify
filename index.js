@@ -590,7 +590,11 @@ function getBranchTypes (context, schema, schemaId) {
     if (!JSON_TYPES.has(type)) return null
   }
   if (typedSchema.nullable === true) types.add('null')
-  return { types, typeOnly: target.onlyRefs && isTypeOnlySchema(typedSchema) }
+  const typeOnly = target.onlyRefs && isTypeOnlySchema(typedSchema)
+  // A redundant guard slows successful matches. Only follow references
+  // when the type check can replace the entire validator call.
+  if (schema.$ref !== undefined && !typeOnly) return null
+  return { types, typeOnly }
 }
 
 // True when the schema of an anyOf/oneOf branch accepts strings but not objects.
@@ -2525,7 +2529,11 @@ function buildOneOf (context, location, input) {
 
   const branchesTypes = new Array(oneOfs.length)
   for (let index = 0; index < oneOfs.length; index++) {
-    branchesTypes[index] = getBranchTypes(context, oneOfs[index], location.schemaId)
+    // Leave multi-way reference dispatch unchanged. A type guard cannot
+    // distinguish two referenced objects even if a third branch is scalar.
+    branchesTypes[index] = oneOfs.length > 2 && oneOfs[index].$ref
+      ? null
+      : getBranchTypes(context, oneOfs[index], location.schemaId)
   }
   const sameTypes = haveSameBranchTypes(branchesTypes)
   const branches = new Array(oneOfs.length)
