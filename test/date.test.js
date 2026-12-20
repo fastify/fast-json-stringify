@@ -3,6 +3,7 @@
 const { test } = require('node:test')
 const validator = require('./utils/validator')
 const build = require('..')
+const Serializer = require('../lib/serializer')
 
 process.env.TZ = 'UTC'
 
@@ -911,4 +912,62 @@ test('should escape strings that are not valid dates', (t) => {
       t.assert.deepStrictEqual(JSON.parse(output), { ts: value })
     }
   }
+})
+
+test('date-time computed from the time value matches toISOString() and the getUTC*() methods', (t) => {
+  const serializer = new Serializer()
+  const check = (date, expected, message) => {
+    t.assert.equal(serializer.asDateTime(date), `"${expected}"`, message)
+    t.assert.equal(serializer.asDateTimeValue(date), expected, message)
+  }
+
+  // both sides of every month end, of the years around the leap year rules and
+  // of the range written with a four-digit year
+  for (const year of [-1, 0, 1, 4, 99, 100, 400, 1600, 1899, 1900, 1969, 1970, 2000, 2023, 2024, 2100, 9999, 10000]) {
+    for (let month = 0; month < 12; month++) {
+      const start = new Date(0).setUTCFullYear(year, month, 1)
+      for (const time of [start - 1, start, start + 45296789]) {
+        const date = new Date(time)
+        check(date, date.toISOString())
+      }
+    }
+  }
+
+  // an overridden method is called, wherever it comes from
+  const iso = '2023-11-21T01:03:25.800Z'
+  const fields = {
+    getUTCFullYear: '0007-11-21T01:03:25.800Z',
+    getUTCMonth: '2023-08-21T01:03:25.800Z',
+    getUTCDate: '2023-11-07T01:03:25.800Z',
+    getUTCHours: '2023-11-21T07:03:25.800Z',
+    getUTCMinutes: '2023-11-21T01:07:25.800Z',
+    getUTCSeconds: '2023-11-21T01:03:07.800Z',
+    getUTCMilliseconds: '2023-11-21T01:03:25.007Z'
+  }
+  for (const [method, expected] of Object.entries(fields)) {
+    const own = new Date(iso)
+    own[method] = () => 7
+    check(own, expected, `own ${method}`)
+
+    class CustomDate extends Date {}
+    CustomDate.prototype[method] = () => 7
+    check(new CustomDate(iso), expected, `inherited ${method}`)
+  }
+
+  // a Proxy has no time value: it works only if its methods are bound to the Date
+  const reads = []
+  const bound = new Proxy(new Date(iso), {
+    get (target, key) {
+      reads.push(key)
+      return target[key].bind(target)
+    }
+  })
+  check(bound, iso)
+  t.assert.deepStrictEqual(reads.sort(), Object.keys(fields).concat(Object.keys(fields)).sort())
+  for (const notADate of [new Proxy(new Date(iso), {}), Object.create(Date.prototype)]) {
+    t.assert.throws(() => serializer.asDateTime(notADate), TypeError)
+    t.assert.throws(() => serializer.asDateTimeValue(notADate), TypeError)
+  }
+  t.assert.throws(() => serializer.asDateTime(new Date(NaN)), RangeError)
+  t.assert.throws(() => serializer.asDateTimeValue(new Date(NaN)), RangeError)
 })
