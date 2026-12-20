@@ -1039,3 +1039,76 @@ test('anyOf/oneOf type tests select the same branch as the Ajv validators', (t) 
 
   t.assert.equal(compared, schemas.length * values.length * 2)
 })
+
+test('anyOf/oneOf format prechecks select the same branch as the Ajv validators', (t) => {
+  const seeds = {
+    date: ['2024-02-29', '2023-02-29', '0000-01-01', '2024-13-01', '2024-04-31'],
+    'date-time': [
+      '2024-05-06T10:20:30Z', '2024-05-06t10:20:30z', '2024-05-06 10:20:30Z',
+      '2024-05-06T10:20:30.123456+05:30', '2024-05-06T10:20:30-0530', '2024-05-06T10:20:30+05',
+      '2016-12-31T23:59:60Z', '2024-05-06T10:20:30'
+    ],
+    uuid: ['123e4567-e89b-12d3-a456-426614174000', '123E4567-E89B-12D3-A456-426614174000', 'urn:uuid:123e4567-e89b-12d3-a456-426614174000']
+  }
+  const edits = ['', '-', '0', '9', 'a', '.', ':', ' ', '\n', '\u0660', '\u{1f600}']
+
+  // Every seed, its prefixes, and the seed with one character removed, replaced or inserted.
+  const strings = new Set(['', 'plain text', '-'.repeat(36), '-'.repeat(45)])
+  for (const seed of Object.values(seeds).flat()) {
+    strings.add(seed)
+    for (let i = 0; i <= seed.length; i++) {
+      strings.add(seed.slice(0, i))
+      for (const edit of edits) {
+        strings.add(seed.slice(0, i) + edit + seed.slice(i + 1))
+        strings.add(seed.slice(0, i) + edit + seed.slice(i))
+      }
+    }
+  }
+  const others = [
+    0, 1.5, NaN, Infinity, 10n, true, null, undefined, [], ['2024-05-06'], {}, Object.create(null),
+    new Date(0), new Date(NaN), { toJSON: () => '2024-05-06' }, { toJSON: () => 1 }, { toJSON: 'not a function' },
+    () => {}, Symbol('symbol')
+  ]
+
+  const run = (stringify, value) => {
+    try {
+      return stringify(value)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      return `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+  }
+
+  // Custom Ajv options turn the prechecks off: every branch calls its validator.
+  const compare = (schema, values) => {
+    const prechecked = build(schema)
+    const validators = build(schema, { ajv: {} })
+    let accepted = 0
+    for (const value of values) {
+      const expected = run(validators, value)
+      const actual = run(prechecked, value)
+      if (actual !== expected) {
+        t.assert.equal(actual, expected, `${JSON.stringify(schema)} with ${String(value)}`)
+      }
+      if (!expected.startsWith('TypeError')) accepted++
+    }
+    return accepted
+  }
+
+  for (const format of Object.keys(seeds)) {
+    const branch = { type: 'string', format }
+    const accepted = compare({ anyOf: [branch, { type: 'null' }] }, strings)
+    t.assert.ok(accepted > 1 && accepted < strings.size, `${format} accepts ${accepted} of ${strings.size} strings`)
+
+    const values = [...seeds[format], ...others]
+    compare({ oneOf: [branch, { type: 'integer' }] }, values)
+    compare({ anyOf: [{ ...branch, nullable: true }, { type: 'integer' }] }, values)
+    compare({ anyOf: [{ ...branch, maxLength: 25 }, { type: 'integer' }] }, values)
+    compare({ anyOf: [{ type: ['string', 'number'], format }, { type: 'null' }] }, values)
+    compare({ anyOf: [{ type: ['string', 'object'], format }, { type: 'null' }] }, values)
+    for (const other of Object.keys(seeds)) {
+      // both branches accept the same types
+      compare({ anyOf: [branch, { type: 'string', format: other }] }, [...values, ...seeds[other]])
+    }
+  }
+})
