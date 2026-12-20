@@ -2025,6 +2025,11 @@ function buildOneOf (context, location, input) {
   for (let index = 0; index < oneOfs.length; index++) {
     branchesTypes[index] = getBranchTypes(context, oneOfs[index])
   }
+  // A type guard cannot distinguish overlapping object branches. Keep the
+  // original validator dispatch for the whole union in that case.
+  if (branchesTypes.filter(types => types?.has('object')).length > 1) {
+    branchesTypes.fill(null)
+  }
   const sameTypes = haveSameBranchTypes(branchesTypes)
 
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
