@@ -302,3 +302,135 @@ test('a definition shared by several references counts the depth of each one', (
     }
   }
 })
+
+// `count` definitions that all reference each other
+function createMutualReferences (count) {
+  const definitions = {}
+  for (let i = 0; i < count; i++) {
+    const properties = {}
+    for (let j = 0; j < count; j++) {
+      properties[`p${j}`] = { $ref: `#/definitions/d${j}` }
+    }
+    definitions[`d${i}`] = { type: 'object', properties }
+  }
+  return { definitions, type: 'object', properties: { a: { $ref: '#/definitions/d0' } } }
+}
+
+test('walks each location of a recursive schema once', (t) => {
+  // The number of paths is factorial: fail on the number of reads, not on time
+  const countReads = (schemas) => {
+    let reads = 0
+    for (const key in schemas) {
+      const properties = schemas[key].properties
+      Object.defineProperty(schemas[key], 'properties', {
+        enumerable: true,
+        get () {
+          if (++reads > 1e5) throw new Error('too many reads')
+          return properties
+        }
+      })
+    }
+  }
+
+  const mutual = createMutualReferences(12)
+  countReads(mutual.definitions)
+  t.assert.equal(build(mutual)({ a: { p3: { p11: { x: 1 } } } }), '{"a":{"p3":{"p11":{}}}}')
+
+  // Siblings that differ give each child its own merged schema
+  const root = { type: 'object', properties: {} }
+  for (let i = 0; i < 12; i++) {
+    root.properties[`p${i}`] = { $ref: '#', required: [`p${i}`] }
+  }
+  countReads({ root })
+  t.assert.throws(() => build(root)({ p0: {} }), { message: '"p0" is required!' })
+})
+
+test('limits the depth of the paths through a recursive schema', (t) => {
+  // One level to enter the definitions, one for each of them, and back to one
+  const mutual = createMutualReferences(5)
+  t.assert.throws(() => build(mutual, { maxDepth: 5 }), { message: 'schema exceeds maximum depth of 5' })
+  t.assert.doesNotThrow(() => build(mutual, { maxDepth: 6 }))
+
+  // The deepest path, x -> b -> a -> leaf, goes through `b` after it was walked from `a`
+  const schema = {
+    type: 'object',
+    definitions: {
+      a: {
+        type: 'object',
+        properties: {
+          b: { $ref: '#/definitions/b' },
+          leaf: { type: 'object', properties: { l1: { type: 'object', properties: { l2: { type: 'string' } } } } }
+        }
+      },
+      b: { type: 'object', properties: { a: { $ref: '#/definitions/a' } } }
+    },
+    properties: { x: { $ref: '#/definitions/b' } }
+  }
+  t.assert.throws(() => build(schema, { maxDepth: 4 }), { message: 'schema exceeds maximum depth of 4' })
+  t.assert.doesNotThrow(() => build(schema, { maxDepth: 5 }))
+
+  // A path that is too deep is reported before an error found after it
+  schema.properties.y = { $ref: 'missing#' }
+  t.assert.throws(() => build(schema, { maxDepth: 4 }), { message: 'schema exceeds maximum depth of 4' })
+  t.assert.throws(
+    () => build(schema, { maxDepth: 5 }),
+    { message: 'Cannot resolve ref "missing#". Schema with id "missing" is not found.' }
+  )
+})
+
+test('adds up the depth of the references of a cycle', (t) => {
+  const nest = (depth, schema) => depth === 0 ? schema : { type: 'object', properties: { n: nest(depth - 1, schema) } }
+  // `a` is walked from n, then reached one level deeper from y: 2 + 3 + 3
+  const schema = {
+    ...nest(1, { $ref: '#/definitions/a' }),
+    definitions: {
+      a: nest(3, { $ref: '#/definitions/b' }),
+      b: nest(3, { $ref: '#/definitions/a' })
+    }
+  }
+  schema.properties.y = nest(1, { $ref: '#/definitions/a' })
+
+  t.assert.throws(() => build(schema, { maxDepth: 7 }), { message: 'schema exceeds maximum depth of 7' })
+  t.assert.doesNotThrow(() => build(schema, { maxDepth: 8 }))
+})
+
+test('counts the depth of a path that enters a cycle below one of its definitions', (t) => {
+  const object = (properties) => ({ type: 'object', properties })
+  const a = { $ref: '#/definitions/a' }
+  // y -> a.b (1) -> c (2) -> a (3) -> d (4) -> e (5) -> f (6)
+  const schema = {
+    definitions: {
+      a: object({ b: object({ c: object({ a }) }), d: object({ e: object({ f: a }) }) })
+    },
+    ...object({ y: { $ref: '#/definitions/a/properties/b' } })
+  }
+  t.assert.throws(() => build(schema, { maxDepth: 5 }), { message: 'schema exceeds maximum depth of 5' })
+  t.assert.doesNotThrow(() => build(schema, { maxDepth: 6 }))
+})
+
+test('gives up the search for a path that is too deep in a large recursive schema', (t) => {
+  // x and y are only reachable through d0, so a path meets one of them: the
+  // deepest one has a depth of 16, the upper bound counts both and is 17
+  const schema = createMutualReferences(14)
+  for (const name of ['x', 'y']) {
+    schema.definitions.d0.properties[name] = { $ref: `#/definitions/${name}` }
+    schema.definitions[name] = { type: 'object', properties: { d0: { $ref: '#/definitions/d0' } } }
+  }
+  t.assert.doesNotThrow(() => build(schema, { maxDepth: 16 }))
+})
+
+test('walks two schemas that share a location string', (t) => {
+  // The pointer of "a/b" is the one a $ref uses for the literal key "a~1b"
+  const schema = {
+    type: 'object',
+    definitions: {
+      'a/b': { type: 'string' },
+      'a~1b': { type: 'object', properties: { c: { type: 'object', properties: { d: { type: 'string' } } } } }
+    },
+    properties: {
+      x: { type: 'object', properties: { y: { $ref: '#/definitions/a~1b' } } }
+    }
+  }
+  t.assert.throws(() => build(schema, { maxDepth: 3 }), { message: 'schema exceeds maximum depth of 3' })
+  t.assert.equal(build(schema, { maxDepth: 4 })({ x: { y: { c: { d: 'v' } } } }), '{"x":{"y":{"c":{"d":"v"}}}}')
+})
