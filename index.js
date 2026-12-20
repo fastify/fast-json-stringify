@@ -473,15 +473,6 @@ const AJV_TYPE_TESTS = {
 
 const TYPE_ONLY_KEYWORDS = new Set(['type', 'nullable'])
 
-// Necessary conditions of the ajv-formats checks: a string that fails one is
-// rejected by the format too, a string that passes still goes to the validator.
-const FORMAT_PRECHECKS = new Map([
-  ['date', (data) => `${data}.length === 10 && ${data}.charCodeAt(4) === 45 && ${data}.charCodeAt(7) === 45`],
-  ['date-time', (data) => `${data}.length >= 20 && ${data}.charCodeAt(4) === 45 && ${data}.charCodeAt(7) === 45`],
-  // 45 with the urn:uuid: prefix
-  ['uuid', (data) => `(${data}.length === 36 || ${data}.length === 45)`]
-])
-
 // The types an anyOf/oneOf branch accepts, or null when they cannot be told
 // from the branch itself. Only with the default Ajv options.
 function getBranchTypes (context, schema) {
@@ -526,10 +517,8 @@ function isTypeOnlyBranch (schema) {
 function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
   const schema = location.schema
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
-  const formatPrecheck = branchTypes !== null && branchTypes.has('string')
-    ? FORMAT_PRECHECKS.get(schema.format)
-    : undefined
-  if (branchTypes === null || (sameTypes && !typeOnly && formatPrecheck === undefined)) {
+  const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
+  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
     return buildBranchValidation(context, location, input)
   }
 
@@ -545,7 +534,7 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   for (const type of types) {
     if (typeTest !== '') typeTest += ' || '
     typeTest += AJV_TYPE_TESTS[type](input)
-    if (type === 'string' && formatPrecheck !== undefined) typeTest += ` && ${formatPrecheck(input)}`
+    if (type === 'string' && formatPrecheck) typeTest += ` && ${input}.length >= 20`
   }
 
   return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
