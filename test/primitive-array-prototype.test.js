@@ -54,8 +54,9 @@ for (const [name, schema, data, options] of cases) {
 }
 
 // On V8 >= 13.8 arrays of booleans and small integers are copied and handed to
-// JSON.stringify. Whatever item defeats them, the output, the error thrown and
-// the reads of the input must be those of the per-item serializer.
+// JSON.stringify, and a string array that misses early escapes its prefix in
+// JS. Whatever item defeats them, the output, the error thrown and the reads of
+// the input must be those of the per-item serializer.
 test('primitive array fast paths match the per-item serializer', t => {
   const HOLE = {}
   const edges = [
@@ -64,9 +65,11 @@ test('primitive array fast paths match the per-item serializer', t => {
     '7', '1.5', 'x', 'a"\\\n\u2028\ud800', null, undefined, HOLE,
     { valueOf () { return 3 } }, { toJSON () { return 4 } }, [], [1], new Date(0), /re/
   ]
+  const strings = ['plain', 'a"b', 'back\\slash', 'line\nbreak', '\u2028', '\ud800', '\u00e9', '']
   const kinds = [
     ['boolean', [0, 15, 16, 511, 512, 513, 700], (i) => i % 3 === 0],
-    ['integer', [0, 15, 16, 511, 512, 513], (i) => (i * 37) % 2001 - 1000]
+    ['integer', [0, 15, 16, 511, 512, 513], (i) => (i * 37) % 2001 - 1000],
+    ['string', [8, 16], (i) => strings[i % strings.length]]
   ]
   class SubArray extends Array {}
   const environments = [
