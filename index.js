@@ -781,12 +781,11 @@ function isFalseSchema (context, location) {
 // text. The cache is bounded and dropped for good once it keeps missing.
 const KEY_CACHE_SIZE = 256
 const KEY_CACHE_MAX_KEY_LENGTH = 64
-const KEY_CACHE_MAX_MISSES = 256
+const KEY_CACHE_MAX_MISSES = 64
 const KEY_SERIALIZER = `
     let keyCache = new Map()
     let keyCacheMisses = 0
     function asKey (key) {
-      if (key.length > ${KEY_CACHE_MAX_KEY_LENGTH}) return asString(key) + JSON_STR_COLONS
       let json = keyCache.get(key)
       if (json === undefined) {
         json = asString(key) + JSON_STR_COLONS
@@ -821,6 +820,8 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
   if (patternPropertiesSchema !== undefined) {
     for (const propertyKey in patternPropertiesSchema) {
       context.hasPatternKeys = true
+      const { quote, write } = STRING_WRITER
+      const uncachedPrefix = addComma.replace('JSON_STR_COMMA', JSON.stringify(',' + quote)).replace('JSON_STR_BEGIN_OBJECT', JSON.stringify('{' + quote))
       const propertyLocation = patternPropertiesLocation.getPropertyLocation(propertyKey)
 
       if (isFalseSchema(context, propertyLocation)) {
@@ -832,8 +833,14 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
 
       code += `
         if (${buildPatternTest(propertyKey, 'key')}) {
-          ${addComma}
-          json += keyCache === null ? asString(key) + JSON_STR_COLONS : asKey(key)
+          if (keyCache === null || key.length > ${KEY_CACHE_MAX_KEY_LENGTH}) {
+            ${uncachedPrefix}
+            json += ${write}(key)
+            json += ${JSON.stringify(quote + ':')}
+          } else {
+            ${addComma}
+            json += asKey(key)
+          }
           ${buildValue(context, propertyLocation, 'value')}
           continue
         }
