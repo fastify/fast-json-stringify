@@ -46,8 +46,8 @@ const PROJECTION_TIER = Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY) + Nu
 const PRIMITIVE_FAST_PATH_MIN_LENGTH = [{ integer: 3e5, number: 3e5, string: 128 }, { integer: 512, number: 128, string: 8 }][+(nodeMajor >= 22)]
 const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
 // Short arrays (V8 >= 13.8): booleans from 16 items and integers under 2^20
-// are copied and handed to JSON.stringify by a function of their own. After two consecutive
-// misses, skip the next 63 eligible calls. A success resets the backoff.
+// are copied and handed to JSON.stringify by a function of their own. Retry immediately after one
+// miss, then double the retry interval up to 64 calls. A success resets it.
 const NO_SHORT_ARRAY_FAST_PATH = { enabled: 0, minLength: 0, range: '', condition: '', store: '', copy: '', template: '' }
 const SHORT_ARRAY_FAST_PATH_MIN_LENGTH = 16
 const INTEGER_ARRAY_FAST_PATH = {
@@ -1746,23 +1746,35 @@ function buildArray (context, location, input) {
         const short = fastPath.short
         const template = `fjsCopyTemplate_${functionName}`
         const skip = `fjsShortSkip_${functionName}`
-        const misses = `fjsShortMisses_${functionName}`
+        const delay = `fjsShortDelay_${functionName}`
+        // asInteger writes null and undefined as zero for non-nullable items.
+        // Bun prefers coalescing on read. On V8 keep the check off the hot loop.
+        const integerDefault = short.template === 'integer' ? ' ?? 0' : ''
+        const bunInteger = Number(short.template === 'integer' && Boolean(process.versions.bun))
+        const itemDefault = ['', integerDefault][bunInteger]
+        const onNull = [`if (v == null) {
+                  copy[i] = 0
+                  continue
+                }`, ''][bunInteger]
+        const backoff = `${skip} = ${delay}
+          if (${delay} < 63) ${delay} = ${delay} * 2 + 1`
         // A function of its own, so the array function stays small enough to inline.
         const shortFunctionCode = `
         const ${template} = serializer.copyTemplates.${short.template}
         let ${skip} = 0
-        let ${misses} = 0
+        let ${delay} = 0
         function ${functionName}_short (obj, arrayLength) {
           let json
-          const v = obj[0]
-          if (${short.condition} && ${template}.constructor === Array && Array[Symbol.species] === Array) {
+          const v = obj[0]${integerDefault}
+          if ((${short.condition}) && ${template}.constructor === Array && Array[Symbol.species] === Array) {
             const copy = ${short.copy.replaceAll('TEMPLATE', template)}
             if (Array.prototype.toJSON !== undefined) Object.setPrototypeOf(copy, null)
             copy[0] = ${short.store}
             for (let i = 1; i < arrayLength; i++) {
-              const v = obj[i]
+              const v = obj[i]${itemDefault}
               if (!(${short.condition})) {
-                if (++${misses} >= 2) ${skip} = 63
+                ${onNull}
+                ${backoff}
                 if (i < 8) {
                   json = JSON_STR_BEGIN_ARRAY
                   for (let j = 0; j < i; j++) {
@@ -1784,11 +1796,11 @@ function buildArray (context, location, input) {
               }
               copy[i] = ${short.store}
             }
-            ${misses} = 0
+            ${delay} = 0
             return JSON.stringify(copy)
           }
           // The first item is already read: finish with the plain loop, no copy made.
-          if (++${misses} >= 2) ${skip} = 63
+          ${backoff}
           json = JSON_STR_BEGIN_ARRAY
           ${valueCode}
           for (let i = 1; i < arrayLength; i++) {

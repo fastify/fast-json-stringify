@@ -947,3 +947,27 @@ test('short boolean arrays read each element once across null and boolean inputs
     t.assert.equal(reads, i + 1)
   }
 })
+
+test('short integer arrays preserve coercion and read each item once across retries', t => {
+  const items = { type: 'integer' }
+  const stringify = build({ type: 'array', items }, { objectMechanism: 'default' })
+  const expected = Array.from({ length: 100 }, (_, i) => i)
+  for (const item of [null, undefined, 2 ** 20, 2 ** 20, 1.5, -1, null, 7]) {
+    const values = expected.slice()
+    let reads = 0
+    Object.defineProperty(values, 50, {
+      get () {
+        reads++
+        return item
+      }
+    })
+    const output = expected.slice()
+    output[50] = Math.trunc(item ?? 0)
+    t.assert.equal(stringify(values), JSON.stringify(output))
+    t.assert.equal(reads, 1)
+  }
+
+  const nullable = build({ type: 'array', items: { ...items, nullable: true } }, { objectMechanism: 'default' })
+  expected[50] = null
+  t.assert.equal(nullable(expected), JSON.stringify(expected))
+})
