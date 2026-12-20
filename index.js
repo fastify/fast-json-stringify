@@ -48,7 +48,7 @@ const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
 // Short arrays (V8 >= 13.8): booleans from 16 items and integers under 2^20
 // are copied and handed to JSON.stringify by a function of their own. Retry immediately after one
 // miss, then double the retry interval up to 64 calls. A success resets it.
-const NO_SHORT_ARRAY_FAST_PATH = { enabled: 0, minLength: 0, range: '', condition: '', store: '', copy: '', template: '' }
+const NO_SHORT_ARRAY_FAST_PATH = { enabled: 0, minLength: 0, range: '', condition: '', store: '', copy: '', template: '', integerDefault: '', bunInteger: 0 }
 const SHORT_ARRAY_FAST_PATH_MIN_LENGTH = 16
 const INTEGER_ARRAY_FAST_PATH = {
   condition: 'Number.isInteger(v)',
@@ -61,7 +61,9 @@ const INTEGER_ARRAY_FAST_PATH = {
     condition: 'typeof v === \'number\' && (v | 0) === v && v < 1048576 && v > -1048576',
     store: 'v | 0',
     copy: 'TEMPLATE.slice(0, arrayLength)',
-    template: 'integer'
+    template: 'integer',
+    integerDefault: ' ?? 0',
+    bunInteger: Number(Boolean(process.versions.bun))
   }][PROJECTION_TIER]
 }
 const NUMBER_ARRAY_FAST_PATH = { condition: 'typeof v === \'number\' && v === v', minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.number, long: 1, short: NO_SHORT_ARRAY_FAST_PATH }
@@ -81,7 +83,9 @@ const BOOLEAN_ARRAY_FAST_PATH = [null, null, {
     condition: 'true',
     store: 'typeof v === "boolean" ? v : !!v',
     copy: `arrayLength <= ${Serializer.COPY_TEMPLATE_LENGTH} ? TEMPLATE.slice(0, arrayLength) : new Array(arrayLength)`,
-    template: 'boolean'
+    template: 'boolean',
+    integerDefault: '',
+    bunInteger: 0
   }
 }][PROJECTION_TIER]
 
@@ -1749,8 +1753,7 @@ function buildArray (context, location, input) {
         const delay = `fjsShortDelay_${functionName}`
         // asInteger writes null and undefined as zero for non-nullable items.
         // Bun prefers coalescing on read. On V8 keep the check off the hot loop.
-        const integerDefault = short.template === 'integer' ? ' ?? 0' : ''
-        const bunInteger = Number(short.template === 'integer' && Boolean(process.versions.bun))
+        const { integerDefault, bunInteger } = short
         const itemDefault = ['', integerDefault][bunInteger]
         const onNull = [`if (v == null) {
                   copy[i] = 0
