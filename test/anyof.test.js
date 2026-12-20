@@ -1138,6 +1138,7 @@ test('anyOf/oneOf branches with only `required` select the same branch as the Aj
   const a = { required: ['a'] }
   const b = { required: ['b'] }
   const branches = [
+    [{ required: Array.from({ length: 200 }, (_, i) => 'key' + i) }, b],
     [a], [a, b], [b, a], [{ required: ['a', 'b'] }, b], [{ required: ['b', 'a'] }, a],
     [{ required: ['it\'s "c"\n'] }, a], [{ required: ['toString'] }], [{ required: ['__proto__', 'a'] }],
     [{ required: [] }, a], [{ required: ['a'], minProperties: 2 }, b]
