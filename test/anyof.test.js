@@ -1112,3 +1112,75 @@ test('anyOf/oneOf format prechecks select the same branch as the Ajv validators'
     }
   }
 })
+
+test('anyOf/oneOf array item tests select the same branch as the Ajv validators', (t) => {
+  const types = ['string', 'number', 'integer', 'boolean', 'null']
+  const items = [
+    'string', '', '1', 0, -0, 1, 1.5, -1, 2 ** 53, NaN, Infinity, -Infinity,
+    true, false, null, undefined, 10n, [], ['a'], {}, Object.create(null),
+    new Date(0), { toJSON: () => 'json' }, { toJSON: () => 1 }, { toJSON: 'not a function' },
+    Object.assign([], { toJSON: () => 'json' }), () => {}, Symbol('symbol')
+  ]
+  const valid = { string: 'a', number: 1.5, integer: 1, boolean: true, null: null }
+
+  const array = (type) => ({ type: 'array', items: { type } })
+  const pairs = types.flatMap((first) => types.filter((second) => second !== first).map((second) => [first, second]))
+  const schemas = [
+    ...types.map((type) => ({ anyOf: [array(type)] })),
+    ...pairs.map(([first, second]) => ({ anyOf: [array(first), array(second)] })),
+    ...types.map((type) => ({ oneOf: [{ type: 'object' }, array(type), { type: 'string' }] })),
+    // not only a primitive item type: the validator is called
+    ...types.map((type) => ({ anyOf: [{ ...array(type), minItems: 2 }, { type: 'null' }] })),
+    ...types.map((type) => ({ anyOf: [{ ...array(type), nullable: true }, { type: 'string' }] })),
+    { anyOf: [{ type: 'array', items: { type: 'string', maxLength: 1 } }, array('integer')] },
+    { anyOf: [{ type: 'array', items: { type: ['string', 'null'] } }, array('integer')] },
+    { anyOf: [{ type: 'array', items: { type: 'array' } }, array('integer')] },
+    { anyOf: [{ type: 'array', items: true }, { type: 'null' }] },
+    { anyOf: [{ type: 'array', description: 'no items' }, { type: 'null' }] }
+  ]
+
+  const values = [[], new Array(2), null, undefined, 'string', 1, {}, { length: 1, 0: 1 }, new Uint8Array(1)]
+  for (const item of items) {
+    values.push([item])
+    for (const type of types) {
+      values.push([item, valid[type], valid[type]], [valid[type], valid[type], item])
+    }
+  }
+
+  // Runs on a proxy of the value that records every read of the array and of its items.
+  const run = (stringify, value) => {
+    const reads = []
+    const record = (target, name) => new Proxy(target, {
+      get (target, key) {
+        reads.push(`${name}.${String(key)}`)
+        const read = target[key]
+        return Array.isArray(target) && read?.constructor === Object ? record(read, String(key)) : read
+      }
+    })
+    const input = Array.isArray(value) ? record(value, 'array') : value
+    let result
+    try {
+      result = stringify(input)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      result = `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+    return `${result} after ${reads}`
+  }
+
+  let compared = 0
+  for (const schema of schemas) {
+    const tested = build(schema)
+    // Custom Ajv options turn the item tests off: every branch calls its validator.
+    const validators = build(schema, { ajv: {} })
+
+    for (const value of values) {
+      const expected = run(validators, value)
+      const actual = run(tested, value)
+      if (actual !== expected) t.assert.equal(actual, expected, JSON.stringify(schema))
+      compared++
+    }
+  }
+
+  t.assert.equal(compared, schemas.length * values.length)
+})
