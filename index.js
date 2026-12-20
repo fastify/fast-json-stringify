@@ -614,16 +614,40 @@ function buildRequiredOnlyTest (context, schema, input) {
   return `(!${AJV_TYPE_TESTS.object(input)} || (${present}))`
 }
 
+// From 200 `enum` values on, Ajv compares in a loop (its `loopEnum` default).
+const MAX_INLINE_ENUM_VALUES = 199
+
+// The same as buildRequiredOnlyTest() for a branch with only an `enum` of
+// primitive values.
+function buildEnumOnlyTest (context, schema, input) {
+  const values = schema.enum
+  if (
+    context.options.ajv !== undefined ||
+    !Array.isArray(values) ||
+    values.length > MAX_INLINE_ENUM_VALUES ||
+    Object.keys(schema).length !== 1
+  ) return null
+
+  let test = ''
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]
+    if (typeof value === 'object' && value !== null) return null
+    if (i !== 0) test += ' || '
+    test += `${input} === ${JSON.stringify(value)}`
+  }
+  return `(${test})`
+}
+
 // Tests the type of an anyOf/oneOf branch, and the format of a string where
 // that is cheap, before calling its validator: a failed validation allocates an
 // error. A branch with only `type` needs no validator call.
 function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
   const schema = location.schema
-  const requiredOnlyTest = buildRequiredOnlyTest(context, schema, input)
-  if (requiredOnlyTest !== null) {
+  const inlineTest = buildRequiredOnlyTest(context, schema, input) ?? buildEnumOnlyTest(context, schema, input)
+  if (inlineTest !== null) {
     const schemaRef = getValidatorSchemaRef(context, location)
     context.validatorSchemaRefs.add(schemaRef)
-    return `${buildValidator(getValidatorName(context, schemaRef), schemaRef)} && ${requiredOnlyTest}`
+    return `${buildValidator(getValidatorName(context, schemaRef), schemaRef)} && ${inlineTest}`
   }
 
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
