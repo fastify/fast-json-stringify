@@ -914,7 +914,7 @@ test('should escape strings that are not valid dates', (t) => {
   }
 })
 
-test('date-time computed from the time value matches toISOString() and the getUTC*() methods', (t) => {
+test('date-time serialization matches toISOString() and the getUTC*() methods', (t) => {
   const serializer = new Serializer()
   const check = (date, expected, message) => {
     t.assert.equal(serializer.asDateTime(date), `"${expected}"`, message)
@@ -970,4 +970,28 @@ test('date-time computed from the time value matches toISOString() and the getUT
   }
   t.assert.throws(() => serializer.asDateTime(new Date(NaN)), RangeError)
   t.assert.throws(() => serializer.asDateTimeValue(new Date(NaN)), RangeError)
+})
+
+test('date-time reads custom UTC accessors once in method order', (t) => {
+  const serializer = new Serializer()
+  for (const method of ['asDateTime', 'asDateTimeValue']) {
+    let reads = 0
+    const date = Object.defineProperty(new Date(0), 'getUTCHours', {
+      get () {
+        reads++
+        return () => reads
+      }
+    })
+    t.assert.match(serializer[method](date), /T01:00:00/)
+    t.assert.equal(reads, 1)
+    Object.defineProperty(date, 'getUTCMonth', {
+      get () {
+        this.setUTCMonth(2)
+        return Date.prototype.getUTCMonth
+      }
+    })
+    t.assert.match(serializer[method](date), /1970-03-01/)
+    date.getUTCFullYear = null
+    t.assert.throws(() => serializer[method](date), /date.getUTCFullYear is not a function/)
+  }
 })
