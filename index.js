@@ -634,7 +634,8 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   const schema = location.schema
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
-  const itemsType = branchTypes !== null ? getPrimitiveItemsType(schema) : null
+  // JavaScriptCore handles these small unions faster through Ajv.
+  const itemsType = !process.versions.bun && branchTypes !== null ? getPrimitiveItemsType(schema) : null
   if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck && itemsType === null)) {
     return buildBranchValidation(context, location, input)
   }
