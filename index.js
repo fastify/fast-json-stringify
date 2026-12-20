@@ -499,6 +499,7 @@ function build (schema, options) {
     buildingSet: new Set(),
     largeArraySize: 2e4,
     hasObjectToJSONTest: false,
+    hasPatternKeys: false,
     largeArrayMechanism: 'default',
     objectMechanism: 'default',
     uid: 0
@@ -619,6 +620,7 @@ function build (schema, options) {
     const JSON_STR_NULL = 'null'
     ${[...context.validatorFunctions.values()].map((name) => `let ${name}`).join('\n    ')}
     ${context.hasObjectToJSONTest ? OBJECT_TO_JSON_TEST : ''}
+    ${context.hasPatternKeys ? KEY_SERIALIZER : ''}
   `
 
   // If we have only the invocation of the 'anonymous0' function, we would
@@ -775,6 +777,26 @@ function isFalseSchema (context, location) {
   return location.schema === false
 }
 
+// patternProperties keys usually recur between calls: keep their `"key":`
+// text. The cache is bounded and dropped for good once it keeps missing.
+const KEY_CACHE_SIZE = 256
+const KEY_CACHE_MAX_KEY_LENGTH = 64
+const KEY_CACHE_MAX_MISSES = 1024
+const KEY_SERIALIZER = `
+    let keyCache = new Map()
+    let keyCacheMisses = 0
+    function asKey (key) {
+      if (keyCache === null || key.length > ${KEY_CACHE_MAX_KEY_LENGTH}) return asString(key) + JSON_STR_COLONS
+      let json = keyCache.get(key)
+      if (json === undefined) {
+        json = asString(key) + JSON_STR_COLONS
+        if (keyCache.size < ${KEY_CACHE_SIZE}) keyCache.set(key, json)
+        else if (++keyCacheMisses > ${KEY_CACHE_MAX_MISSES}) keyCache = null
+      }
+      return json
+    }
+`
+
 function buildExtraObjectPropertiesSerializer (context, location, addComma, objVar) {
   const schema = location.schema
   const propertiesKeys = Object.keys(schema.properties || {})
@@ -795,6 +817,7 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
 
   if (patternPropertiesSchema !== undefined) {
     for (const propertyKey in patternPropertiesSchema) {
+      context.hasPatternKeys = true
       const propertyLocation = patternPropertiesLocation.getPropertyLocation(propertyKey)
 
       if (isFalseSchema(context, propertyLocation)) {
@@ -807,7 +830,7 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
       code += `
         if (${buildPatternTest(propertyKey, 'key')}) {
           ${addComma}
-          json += asString(key) + JSON_STR_COLONS
+          json += asKey(key)
           ${buildValue(context, propertyLocation, 'value')}
           continue
         }
