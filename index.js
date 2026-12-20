@@ -781,17 +781,20 @@ function isFalseSchema (context, location) {
 // text. The cache is bounded and dropped for good once it keeps missing.
 const KEY_CACHE_SIZE = 256
 const KEY_CACHE_MAX_KEY_LENGTH = 64
-const KEY_CACHE_MAX_MISSES = 1024
+const KEY_CACHE_MAX_MISSES = 256
 const KEY_SERIALIZER = `
     let keyCache = new Map()
     let keyCacheMisses = 0
     function asKey (key) {
-      if (keyCache === null || key.length > ${KEY_CACHE_MAX_KEY_LENGTH}) return asString(key) + JSON_STR_COLONS
+      if (key.length > ${KEY_CACHE_MAX_KEY_LENGTH}) return asString(key) + JSON_STR_COLONS
       let json = keyCache.get(key)
       if (json === undefined) {
         json = asString(key) + JSON_STR_COLONS
         if (keyCache.size < ${KEY_CACHE_SIZE}) keyCache.set(key, json)
         else if (++keyCacheMisses > ${KEY_CACHE_MAX_MISSES}) keyCache = null
+      } else {
+        // Occasional misses in a recurring object should not evict hot keys.
+        keyCacheMisses = 0
       }
       return json
     }
@@ -830,7 +833,7 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
       code += `
         if (${buildPatternTest(propertyKey, 'key')}) {
           ${addComma}
-          json += asKey(key)
+          json += keyCache === null ? asString(key) + JSON_STR_COLONS : asKey(key)
           ${buildValue(context, propertyLocation, 'value')}
           continue
         }
