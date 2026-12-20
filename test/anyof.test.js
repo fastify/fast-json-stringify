@@ -1112,3 +1112,114 @@ test('anyOf/oneOf format prechecks select the same branch as the Ajv validators'
     }
   }
 })
+
+test('anyOf/oneOf $ref branches select the same branch as the Ajv validators', (t) => {
+  const types = ['string', 'number', 'integer', 'boolean', 'null', 'array', 'object']
+  const values = [
+    'string', '', 1, 1.5, NaN, Infinity, true, null, undefined, 10n, [], [1], {}, { a: 1 },
+    new Date(0), { toJSON: () => 'json' }, { toJSON: 'not a function' }, () => {}
+  ]
+
+  const targets = {
+    '': (type) => ({ type }),
+    Nullable: (type) => ({ type, nullable: true }),
+    // Any keyword besides `type` and `nullable` keeps the validator call behind the type test.
+    Validated: (type) => ({ type, description: 'validated' }),
+    Chain: (type) => ({ $ref: `#/definitions/${type}` }),
+    Sibling: (type) => ({ $ref: `#/definitions/${type}`, enum: ['string', 1, true, null] })
+  }
+
+  const ref = (name) => ({ $ref: `#/definitions/${name}` })
+  const schemas = []
+  for (const first of types) {
+    for (const second of types) {
+      const definitions = { [first]: { type: first }, [second]: { type: second } }
+      for (const kind in targets) {
+        schemas.push({
+          definitions: { ...definitions, target: targets[kind](first) },
+          anyOf: [ref('target'), ref(second)]
+        })
+      }
+      schemas.push(
+        {
+          definitions: { a: targets.Validated(first), b: targets.Validated(second) },
+          oneOf: [ref('a'), ref('b')]
+        },
+        { definitions, anyOf: [{ ...ref(first), maxLength: 2 }, ref(second)] },
+        { definitions, anyOf: [{ ...ref(first), type: second }, ref(second)] }
+      )
+    }
+  }
+
+  const string = { type: 'string' }
+  const number = { type: 'number' }
+  const boolean = { type: 'boolean' }
+  const nestedIdInExternal = { anyOf: [{ $ref: 'nestedId#/definitions/a/definitions/c' }, boolean] }
+  schemas.push(
+    { anyOf: [{ $ref: 'string' }, boolean] },
+    { definitions: { b: string }, anyOf: [{ $ref: 'external#/definitions/a' }, boolean] },
+    // without a type
+    { definitions: { a: { const: 1 } }, anyOf: [ref('a'), string] },
+    { definitions: { a: true }, anyOf: [ref('a'), string] },
+    // Ajv resolves the $ref to another schema, or does not convert its target
+    { definitions: { 'a~1b': string, 'a/b': number }, anyOf: [ref('a~1b'), boolean] },
+    { definitions: { a: { propertyNames: string } }, anyOf: [ref('a/propertyNames'), boolean] },
+    {
+      type: 'object',
+      definitions: { a: number },
+      properties: { value: { $id: 'nested', definitions: { a: string }, anyOf: [ref('a'), boolean] } }
+    },
+    nestedIdInExternal,
+    // types that Ajv rejects, or ignores
+    { components: { a: { type: 'unknown', const: 1 } }, anyOf: [{ $ref: '#/components/a' }, string] },
+    {
+      type: 'object',
+      components: { a: { type: [], const: 1 } },
+      properties: { value: { anyOf: [{ $ref: '#/components/a' }, string] } }
+    },
+    // the error of the first branch comes before the missing $ref of the second one
+    { components: { a: { type: 'unknown' } }, anyOf: [{ $ref: '#/components/a' }, ref('missing')] },
+    { $ref: '', anyOf: [{ $ref: '' }, string] }
+  )
+
+  const external = {
+    external: { definitions: { a: ref('b'), b: number } },
+    string
+  }
+  const nestedId = {
+    definitions: {
+      b: number,
+      a: { $id: 'inExternal', definitions: { b: string, c: ref('b') } }
+    }
+  }
+
+  const run = (fn) => {
+    try {
+      return fn()
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      return `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+  }
+
+  for (const schema of schemas) {
+    const options = { schema: schema === nestedIdInExternal ? { nestedId } : external }
+    const typed = run(() => build(schema, options))
+    // Custom Ajv options turn the type tests off: every branch calls its validator.
+    const validators = run(() => build(schema, { ...options, ajv: {} }))
+    if (typeof validators === 'string') {
+      t.assert.equal(typed, validators)
+      continue
+    }
+
+    for (const value of values) {
+      for (const input of [value, { value }]) {
+        const expected = run(() => validators(input))
+        const actual = run(() => typed(input))
+        if (actual !== expected) {
+          t.assert.equal(actual, expected, `${JSON.stringify(schema)} with ${String(value)}`)
+        }
+      }
+    }
+  }
+})
