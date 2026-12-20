@@ -46,14 +46,14 @@ const PROJECTION_TIER = Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY) + Nu
 const PRIMITIVE_FAST_PATH_MIN_LENGTH = [{ integer: 3e5, number: 3e5, string: 128 }, { integer: 512, number: 128, string: 8 }][+(nodeMajor >= 22)]
 const STRING_ARRAY_FAST_PATH_MIN_LENGTH = PRIMITIVE_FAST_PATH_MIN_LENGTH.string
 // Short arrays (V8 >= 13.8): booleans from 16 items and integers under 2^20
-// are copied and handed to JSON.stringify by a function of their own. An array
-// function that keeps missing only tries one call in 64.
+// are copied and handed to JSON.stringify by a function of their own. After two consecutive
+// misses, skip the next 63 eligible calls. A success resets the backoff.
 const NO_SHORT_ARRAY_FAST_PATH = { enabled: 0, minLength: 0, range: '', condition: '', store: '', copy: '', template: '' }
 const SHORT_ARRAY_FAST_PATH_MIN_LENGTH = 16
 const INTEGER_ARRAY_FAST_PATH = {
   condition: 'Number.isInteger(v)',
   minLength: PRIMITIVE_FAST_PATH_MIN_LENGTH.integer,
-  long: [1, 1, 2][PROJECTION_TIER],
+  long: 1,
   short: [NO_SHORT_ARRAY_FAST_PATH, NO_SHORT_ARRAY_FAST_PATH, {
     enabled: 1,
     minLength: SHORT_ARRAY_FAST_PATH_MIN_LENGTH,
@@ -76,8 +76,10 @@ const BOOLEAN_ARRAY_FAST_PATH = [null, null, {
     enabled: 1,
     minLength: SHORT_ARRAY_FAST_PATH_MIN_LENGTH,
     range: `arrayLength <= 0xffffffff && (arrayLength <= ${Serializer.COPY_TEMPLATE_LENGTH} || (Array.prototype.length === 0 && Object.getPrototypeOf(Array.prototype) === Object.prototype && !(Object.getOwnPropertyNames(Object.prototype)[0] >= 0)))`,
-    condition: 'typeof v === \'boolean\'',
-    store: 'v',
+    // Non-nullable asBoolean uses truthiness, with no user conversion
+    // hooks. Coerce during the copy instead of bailing out on a null.
+    condition: 'true',
+    store: 'typeof v === "boolean" ? v : !!v',
     copy: `arrayLength <= ${Serializer.COPY_TEMPLATE_LENGTH} ? TEMPLATE.slice(0, arrayLength) : new Array(arrayLength)`,
     template: 'boolean'
   }
@@ -1743,12 +1745,12 @@ function buildArray (context, location, input) {
         const valueCode = buildValue(context, itemsLocation, 'v')
         const short = fastPath.short
         const template = `fjsCopyTemplate_${functionName}`
-        const calls = `fjsShortCalls_${functionName}`
+        const skip = `fjsShortSkip_${functionName}`
         const misses = `fjsShortMisses_${functionName}`
         // A function of its own, so the array function stays small enough to inline.
         const shortFunctionCode = `
         const ${template} = serializer.copyTemplates.${short.template}
-        let ${calls} = 0
+        let ${skip} = 0
         let ${misses} = 0
         function ${functionName}_short (obj, arrayLength) {
           let json
@@ -1760,7 +1762,7 @@ function buildArray (context, location, input) {
             for (let i = 1; i < arrayLength; i++) {
               const v = obj[i]
               if (!(${short.condition})) {
-                ${misses}++
+                if (++${misses} >= 2) ${skip} = 63
                 if (i < 8) {
                   json = JSON_STR_BEGIN_ARRAY
                   for (let j = 0; j < i; j++) {
@@ -1782,10 +1784,11 @@ function buildArray (context, location, input) {
               }
               copy[i] = ${short.store}
             }
+            ${misses} = 0
             return JSON.stringify(copy)
           }
           // The first item is already read: finish with the plain loop, no copy made.
-          ${misses}++
+          if (++${misses} >= 2) ${skip} = 63
           json = JSON_STR_BEGIN_ARRAY
           ${valueCode}
           for (let i = 1; i < arrayLength; i++) {
@@ -1797,8 +1800,9 @@ function buildArray (context, location, input) {
         }
         `
         const shortCode = `
-        if (typeof arrayLength === 'number' && arrayLength >= ${short.minLength} && Number.isInteger(arrayLength) && ${misses} * 64 <= ++${calls} && ${short.range}) {
-          return ${functionName}_short(obj, arrayLength)
+        if (typeof arrayLength === 'number' && arrayLength >= ${short.minLength} && Number.isInteger(arrayLength) && ${short.range}) {
+          if (${skip} === 0) return ${functionName}_short(obj, arrayLength)
+          ${skip}--
         }
         `
         functionCode = ['', shortFunctionCode][short.enabled] + functionCode + ['', shortCode][short.enabled]
@@ -1827,20 +1831,11 @@ function buildArray (context, location, input) {
             copy[i] = v
           }
           return JSON.stringify(copy)`
-        // long: 0 none, 1 inside the array function, 2 a function of its own
-        functionCode = ['', '', `
-        function ${functionName}_long (obj, arrayLength) {
-          let json
-          ${longBody}
-        }
-        `][fastPath.long] + functionCode + ['', `
+        // Keep the original long-array loop in the generated serializer.
+        functionCode += ['', `
         // Copying small arrays costs more than the existing loop.
         if (${longCondition}) {
           ${longBody}
-        }
-      `, `
-        if (${longCondition}) {
-          return ${functionName}_long(obj, arrayLength)
         }
       `][fastPath.long]
       }

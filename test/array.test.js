@@ -927,3 +927,23 @@ test('large number array reads each element once across the fallback', (t) => {
   t.assert.equal(stringify(input), JSON.stringify(Array.from({ length: FAST_PATH_LENGTH }, (_, i) => i)))
   t.assert.deepEqual(reads, [0, 1, FAST_PATH_LENGTH >> 1, FAST_PATH_LENGTH - 1])
 })
+
+test('short boolean arrays read each element once across null and boolean inputs', t => {
+  const stringify = build({ type: 'array', items: { type: 'boolean' } }, { objectMechanism: 'default' })
+  const flags = Array(100).fill(true)
+  let reads = 0
+  let last
+  Object.defineProperty(flags, 99, {
+    get () {
+      reads++
+      return last
+    }
+  })
+  for (let i = 0; i < 160; i++) {
+    last = i < 2 || i % 16 === 0 ? null : true
+    const expected = Array(100).fill(true)
+    expected[99] = Boolean(last)
+    t.assert.equal(stringify(flags), JSON.stringify(expected))
+    t.assert.equal(reads, i + 1)
+  }
+})
