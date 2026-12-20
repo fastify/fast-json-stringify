@@ -1112,3 +1112,64 @@ test('anyOf/oneOf format prechecks select the same branch as the Ajv validators'
     }
   }
 })
+
+test('anyOf/oneOf branches with only `required` select the same branch as the Ajv validators', (t) => {
+  // every read of a property is recorded: the test must not add or reorder any
+  let reads = []
+  const tracked = (target) => new Proxy(target, {
+    get (target, key, receiver) {
+      reads.push(String(key))
+      return Reflect.get(target, key, receiver)
+    }
+  })
+
+  const values = [
+    () => ({}), () => ({ a: 'a' }), () => ({ b: 1 }), () => ({ a: 'a', b: 1 }),
+    () => ({ a: undefined, b: 1 }), () => ({ a: null }), () => ({ 'it\'s "c"\n': 1 }),
+    () => Object.create({ a: 'inherited' }), () => Object.assign(Object.create(null), { b: 1 }),
+    () => ({ get a () { throw new Error('getter') } }),
+    () => ({ toJSON: () => ({ a: 'json' }) }), () => ({ a: 'a', toJSON: () => ({ b: 1 }) }),
+    () => Object.assign([], { a: 'a' }), () => Object.assign(() => {}, { a: 'a' }),
+    () => new Date(0), () => [], () => [1], () => 'string', () => '', () => 0, () => 1.5, () => NaN,
+    () => true, () => false, () => null, () => undefined, () => 10n, () => Symbol('symbol')
+  ]
+
+  const object = { type: 'object', properties: { a: { type: 'string' }, b: { type: 'number' } } }
+  const a = { required: ['a'] }
+  const b = { required: ['b'] }
+  const branches = [
+    [a], [a, b], [b, a], [{ required: ['a', 'b'] }, b], [{ required: ['b', 'a'] }, a],
+    [{ required: ['it\'s "c"\n'] }, a], [{ required: ['toString'] }], [{ required: ['__proto__', 'a'] }],
+    [{ required: [] }, a], [{ required: ['a'], minProperties: 2 }, b]
+  ]
+  // these types cannot be merged with the `object` siblings
+  const mixedBranches = [[a, { type: 'string' }], [{ type: 'number' }, a]]
+
+  const run = (stringify, value) => {
+    reads = []
+    let result
+    try {
+      result = stringify(value)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      result = `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+    return { result, reads }
+  }
+
+  for (const [siblings, unions] of [[{}, [...branches, ...mixedBranches]], [object, branches]]) {
+    for (const keyword of ['anyOf', 'oneOf']) {
+      for (const options of unions) {
+        const schema = { ...siblings, [keyword]: options }
+        const inlined = build(schema)
+        // Custom Ajv options turn the inline test off: every branch calls its validator.
+        const validators = build(schema, { ajv: {} })
+        for (const value of values) {
+          const isObject = typeof value() === 'object' && value() !== null
+          const create = () => isObject ? tracked(value()) : value()
+          t.assert.deepStrictEqual(run(inlined, create()), run(validators, create()), `${JSON.stringify(schema)} with ${value}`)
+        }
+      }
+    }
+  }
+})
