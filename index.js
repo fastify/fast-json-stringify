@@ -594,14 +594,46 @@ function isTypeOnlyBranch (schema) {
   return true
 }
 
-// Tests the type of an anyOf/oneOf branch, and the format of a string where
-// that is cheap, before calling its validator: a failed validation allocates an
-// error. A branch with only `type` needs no validator call.
-function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
+// True when a branch after `index` may accept an object without the property.
+function canMatchLaterWithout (branches, branchesTypes, index, property) {
+  for (let i = index + 1; i < branches.length; i++) {
+    const types = branchesTypes[i]
+    // fjs_type: an object with toJSON passes for a string
+    if (types !== null && !types.has('object') && !types.has('string')) continue
+
+    const required = branches[i].required
+    if (!Array.isArray(required) || !required.includes(property)) return true
+  }
+  return false
+}
+
+// Tests the required properties of an anyOf/oneOf branch that only accepts
+// objects, as Ajv does. A property is left to the validator when no later
+// branch can match without it: rejecting the branch early would gain nothing.
+function buildRequiredTest (branches, branchesTypes, index, input) {
+  const required = branches[index].required
+  const types = branchesTypes[index]
+  if (!Array.isArray(required) || types.size !== 1 || !types.has('object')) return ''
+
+  let requiredTest = ''
+  for (let i = 0; i < required.length; i++) {
+    if (!canMatchLaterWithout(branches, branchesTypes, index, required[i])) continue
+    requiredTest += ` && ${input}[${JSON.stringify(required[i])}] !== undefined`
+  }
+  return requiredTest
+}
+
+// Tests the type and the required properties of an anyOf/oneOf branch, and the
+// format of a string where that is cheap, before calling its validator: a failed
+// validation allocates an error. A branch with only `type` needs no validator
+// call.
+function buildTypedBranchValidation (context, location, input, branches, branchesTypes, index, sameTypes) {
   const schema = location.schema
+  const branchTypes = branchesTypes[index]
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
-  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
+  const requiredTest = branchTypes === null ? '' : buildRequiredTest(branches, branchesTypes, index, input)
+  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck && requiredTest === '')) {
     return buildBranchValidation(context, location, input)
   }
 
@@ -614,13 +646,18 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   context.validatorSchemaRefs.add(schemaRef)
   const name = getValidatorName(context, schemaRef)
   let typeTest = ''
-  for (const type of types) {
-    if (typeTest !== '') typeTest += ' || '
-    typeTest += AJV_TYPE_TESTS[type](input)
-    if (type === 'string' && formatPrecheck) typeTest += ` && ${input}.length >= 20`
+  if (sameTypes && !typeOnly && !formatPrecheck) {
+    // the type excludes no branch: only make the property reads safe
+    typeTest = `${input} != null`
+  } else {
+    for (const type of types) {
+      if (typeTest !== '') typeTest += ' || '
+      typeTest += AJV_TYPE_TESTS[type](input)
+      if (type === 'string' && formatPrecheck) typeTest += ` && ${input}.length >= 20`
+    }
   }
 
-  return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
+  return `${buildValidator(name, schemaRef)} && (${typeTest})${requiredTest}${typeOnly ? '' : ` && ${name}(${input})`}`
 }
 
 function resolveValidatorSchemaRef (context, location) {
@@ -2542,7 +2579,7 @@ function buildOneOf (context, location, input) {
 
     branches[index] = {
       stringBranch,
-      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes),
+      condition: buildTypedBranchValidation(context, optionLocation, input, oneOfs, branchesTypes, index, sameTypes),
       nestedResult
     }
   }
