@@ -173,6 +173,7 @@ function schemaDepthError (maxDepth, name) {
 const HAS_REF = 1
 const HAS_ID = 2
 const NEEDS_REF_WALK = 4
+const HAS_NESTED_ID = 8
 
 function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
   if (typeof schema !== 'object' || schema === null) return 0
@@ -208,6 +209,9 @@ function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
       flags |= HAS_ID
       if (typeof value.$id === 'string' && value.$id.charAt(0) !== '#') {
         reservedSchemaIds.add(value.$id)
+        if (depth > 0) {
+          flags |= HAS_NESTED_ID
+        }
       }
     }
 
@@ -541,15 +545,46 @@ const AJV_TYPE_TESTS = {
 
 const TYPE_ONLY_KEYWORDS = new Set(['type', 'nullable'])
 
-// The types an anyOf/oneOf branch accepts, or null when they cannot be told
-// from the branch itself. Only with the default Ajv options.
-function getBranchTypes (context, schema) {
-  if (context.options.ajv !== undefined || schema.type === undefined || schema.$ref !== undefined) {
-    return null
-  }
+const JSON_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'null', 'array', 'object'])
 
-  const types = new Set([].concat(schema.type))
-  if (schema.nullable === true) types.add('null')
+// A $ref that Ajv can read differently: it decodes `~` escapes, and the schema
+// of a propertyNames is not converted for it (see convertSchemaToAjvFormat).
+const AJV_SPECIFIC_REF = /~|\/propertyNames/
+
+// Follows the $refs of an anyOf/oneOf branch to the schema that has a `type`.
+// Returns null when there is none, or when Ajv can resolve a $ref to another
+// schema. A missing or circular $ref is not reported here: the branches before
+// this one are not built yet, and their errors come first.
+function getTypedSchema (context, schema, schemaId) {
+  const seen = new Set()
+  while (schema !== null && schema.type === undefined && typeof schema.$ref === 'string') {
+    const ref = schema.$ref
+    if (context.hasNestedId || AJV_SPECIFIC_REF.test(ref) || seen.has(schema)) return null
+    seen.add(schema)
+
+    const hashIndex = ref.indexOf('#')
+    schemaId = (hashIndex === -1 ? ref : ref.slice(0, hashIndex)) || schemaId
+    schema = getRefResolver(context).getSchema(schemaId, hashIndex === -1 ? '#' : ref.slice(hashIndex))
+  }
+  return schema === null || schema.type === undefined ? null : schema
+}
+
+// The types an anyOf/oneOf branch accepts, or null when they cannot be told.
+// Only with the default Ajv options. A $ref branch accepts the types of its
+// target: keywords next to the $ref can only narrow them.
+function getBranchTypes (context, schema, schemaId) {
+  if (context.options.ajv !== undefined) return null
+
+  const typedSchema = getTypedSchema(context, schema, schemaId)
+  if (typedSchema === null) return null
+
+  const types = new Set([].concat(typedSchema.type))
+  if (types.size === 0) return null
+  // The target of a $ref can be outside of what isValidSchema() checks
+  for (const type of types) {
+    if (!JSON_TYPES.has(type)) return null
+  }
+  if (typedSchema.nullable === true) types.add('null')
   return types
 }
 
@@ -722,6 +757,7 @@ function build (schema, options) {
     largeArraySize: 2e4,
     hasPatternKeys: false,
     hasObjectToJSONTest: false,
+    hasNestedId: (schemaFlags & HAS_NESTED_ID) !== 0,
     largeArrayMechanism: 'default',
     objectMechanism: 'native',
     uid: 0
@@ -739,6 +775,9 @@ function build (schema, options) {
       if (!refResolver.hasSchema(schemaId)) {
         if ((flags & HAS_REF) !== 0) {
           hasRef = true
+        }
+        if ((flags & HAS_NESTED_ID) !== 0) {
+          context.hasNestedId = true
         }
         assertSchemaDepth(optionSchema, maxDepth, key)
         isValidSchema(optionSchema, key)
@@ -2480,7 +2519,7 @@ function buildOneOf (context, location, input) {
 
   const branchesTypes = new Array(oneOfs.length)
   for (let index = 0; index < oneOfs.length; index++) {
-    branchesTypes[index] = getBranchTypes(context, oneOfs[index])
+    branchesTypes[index] = getBranchTypes(context, oneOfs[index], location.schemaId)
   }
   const sameTypes = haveSameBranchTypes(branchesTypes)
   const branches = new Array(oneOfs.length)
