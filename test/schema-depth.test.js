@@ -408,7 +408,7 @@ test('counts the depth of a path that enters a cycle below one of its definition
   t.assert.doesNotThrow(() => build(schema, { maxDepth: 6 }))
 })
 
-test('gives up the search for a path that is too deep in a large recursive schema', (t) => {
+test('accepts a dense component whose depth bound overestimates its longest path', (t) => {
   // x and y are only reachable through d0, so a path meets one of them: the
   // deepest one has a depth of 16, the upper bound counts both and is 17
   const schema = createMutualReferences(14)
@@ -417,6 +417,19 @@ test('gives up the search for a path that is too deep in a large recursive schem
     schema.definitions[name] = { type: 'object', properties: { d0: { $ref: '#/definitions/d0' } } }
   }
   t.assert.doesNotThrow(() => build(schema, { maxDepth: 16 }))
+})
+
+test('checks a deeper entry even after a dense component has been searched', (t) => {
+  const schema = createMutualReferences(12)
+  for (const name of ['x', 'y']) {
+    schema.definitions.d0.properties[name] = { $ref: `#/definitions/${name}` }
+    schema.definitions[name] = { type: 'object', properties: { d0: { $ref: '#/definitions/d0' } } }
+  }
+  // Entering through d1 one level later allows a path through all twelve
+  // definitions, then x or y and back to d0. The old search stopped early.
+  schema.properties.late = { type: 'object', properties: { child: { $ref: '#/definitions/d1' } } }
+  t.assert.throws(() => build(schema, { maxDepth: 14 }), { message: 'schema exceeds maximum depth of 14' })
+  t.assert.doesNotThrow(() => build(schema, { maxDepth: 15 }))
 })
 
 test('walks two schemas that share a location string', (t) => {

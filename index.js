@@ -95,9 +95,8 @@ const IGNORED_REF_SIBLING_KEYWORDS = new Set([
   'writeOnly'
 ])
 
-// How far detectRecursiveSchemas() follows a number that can grow exponentially:
-// the paths through a recursive schema, the ids of the merges that failed
-const MAX_REPEATS = 1e6
+// Limit the number of generated IDs reserved for repeated failed merges.
+const MAX_FAILED_MERGES = 1e6
 
 let schemaIdCounter = 0
 
@@ -2036,8 +2035,7 @@ function buildSingleTypeSerializer (context, location, input) {
 // walked once. The number of such paths can grow factorially with the number of
 // locations, so they are only searched (see isTooDeep()) when the upper bound of
 // their depth, computed from the strongly connected components of the graph
-// (Tarjan's algorithm), does not fit under maxDepth. That search gives up after
-// MAX_REPEATS steps and then accepts the schema.
+// (Tarjan's algorithm), does not fit under maxDepth.
 function detectRecursiveSchemas (context, location) {
   const maxDepth = context.maxDepth
   // Per location string
@@ -2109,6 +2107,7 @@ function detectRecursiveSchemas (context, location) {
         height: -1,
         // the merges that failed below it
         failedMerges: 0,
+        isTarget: false,
         isOnPath: false
       }
       nodes.set(key, node)
@@ -2117,6 +2116,7 @@ function detectRecursiveSchemas (context, location) {
 
     if (isRefTarget) {
       parent.refTarget = node
+      node.isTarget = true
     } else if (parent !== null) {
       if (parent.children === null) {
         parent.children = [node]
@@ -2128,7 +2128,7 @@ function detectRecursiveSchemas (context, location) {
     if (isFirstVisit) {
       const failedMergesBefore = context.unmemoizedMerges
       walk(node, schema, depth)
-      node.failedMerges = Math.min(context.unmemoizedMerges - failedMergesBefore, MAX_REPEATS)
+      node.failedMerges = Math.min(context.unmemoizedMerges - failedMergesBefore, MAX_FAILED_MERGES)
     } else {
       // Take the ids that walking it again would take
       context.unmemoizedMerges += node.failedMerges
@@ -2261,20 +2261,33 @@ function detectRecursiveSchemas (context, location) {
     }
   }
 
-  let steps = 0
-
-  function isTooDeep (node, depth) {
+  // Only a reference can enter a node other than through its unique
+  // schema parent. Track the targets on the path, so visiting them in a
+  // different order can reuse a completed search with the same exclusions.
+  let nextBit = 1n
+  function isTooDeep (node, depth, path) {
     if (depth > maxDepth) return true
-    if (node.isOnPath || depth + node.height <= maxDepth || steps++ > MAX_REPEATS) return false
+    if (node.isOnPath || depth + node.height <= maxDepth) return false
+
+    if (node.isTarget) {
+      if (node.checked === undefined) {
+        node.checked = new Map()
+        node.bit = nextBit
+        nextBit <<= 1n
+      }
+      path |= node.bit
+      if (node.checked.get(path) >= depth) return false
+    }
 
     node.isOnPath = true
-    if (node.refTarget !== null && isTooDeep(node.refTarget, depth)) return true
+    if (node.refTarget !== null && isTooDeep(node.refTarget, depth, path)) return true
     if (node.children !== null) {
       for (const child of node.children) {
-        if (isTooDeep(child, depth + 1)) return true
+        if (isTooDeep(child, depth + 1, path)) return true
       }
     }
     node.isOnPath = false
+    if (node.isTarget) node.checked.set(path, depth)
     return false
   }
 
@@ -2288,7 +2301,8 @@ function detectRecursiveSchemas (context, location) {
       node.height = Infinity
     }
   }
-  if (isTooDeep(nodes.values().next().value, 0)) {
+  const root = nodes.values().next().value
+  if (root.height > maxDepth && isTooDeep(root, 0, 0n)) {
     throw schemaDepthError(maxDepth)
   }
   if (error !== null) throw error
