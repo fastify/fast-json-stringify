@@ -153,6 +153,60 @@ test('empty schema never writes undefined', (t) => {
   })({ x: () => {} }), '{"x":null}')
 })
 
+test('empty schema writes the same as JSON.stringify', (t) => {
+  const values = [
+    0, -0, 1, -1, 1.5, -2.25, NaN, Infinity, -Infinity, 1e21, -1e21, 1e-7, 5e-324,
+    Number.MAX_VALUE, Number.MAX_SAFE_INTEGER + 2,
+    true, false, null, undefined,
+    '', 'a', '"', '\\', '\n', '\u0000', '\u001f', '\u007f', '\u2028', '\ud800', '\udc00a', '\ud83d\ude00',
+    'abcdefg', 'abcdefgh', 'abc"efg', 'abc"efgh', 'abc\\efg', 'abcdef\ud800', 'abcdefg\ud800', '\u00e9\u6f22\u5b57',
+    10n, Object(10n), () => {}, Symbol('s'),
+    Object('str'), Object(1), Object(NaN), Object(false),
+    { toJSON () { return 1 } }, { toJSON () { return undefined } }, { toJSON () { return 10n } },
+    new Date(0), new Date(NaN),
+    [1, 'a', null, undefined, () => {}], { a: 1, b: [true, { c: 'd' }] }, Object.create(null),
+    { get a () { return 1 } }
+  ]
+  const schemas = [
+    {},
+    true,
+    { type: 'object', properties: { x: {} } },
+    { type: 'object', properties: { x: true } },
+    { type: 'array', items: {} }
+  ]
+  t.plan(values.length * schemas.length)
+
+  const run = (fn) => {
+    try {
+      return fn()
+    } catch (err) {
+      return `${err.constructor.name}: ${err.message}`
+    }
+  }
+
+  for (let i = 0; i < schemas.length; i++) {
+    const schema = schemas[i]
+    const stringify = build(schema)
+    for (let j = 0; j < values.length; j++) {
+      const value = values[j]
+      const reference = () => JSON.stringify(value) ?? 'null'
+      let expected
+      let actual
+      if (schema === true || schema.type === undefined) {
+        expected = run(reference)
+        actual = run(() => stringify(value))
+      } else if (schema.type === 'array') {
+        expected = run(() => '[' + reference() + ']')
+        actual = run(() => stringify([value]))
+      } else {
+        expected = value === undefined ? '{}' : run(() => '{"x":' + reference() + '}')
+        actual = run(() => stringify({ x: value }))
+      }
+      t.assert.equal(actual, expected, `${JSON.stringify(schema)}, value #${j}`)
+    }
+  }
+})
+
 test('empty schema on anyOf', (t) => {
   t.plan(4)
 
