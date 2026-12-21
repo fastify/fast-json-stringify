@@ -432,6 +432,18 @@ test('checks a deeper entry even after a dense component has been searched', (t)
   t.assert.doesNotThrow(() => build(schema, { maxDepth: 15 }))
 })
 
+test('bare root references preserve depth checks and recursive output', (t) => {
+  const schema = {
+    type: 'object',
+    properties: { value: { type: 'integer' }, children: { type: 'array', items: { $ref: '#' } } }
+  }
+  for (const objectMechanism of ['native', 'default']) {
+    t.assert.throws(() => build(schema, { objectMechanism, maxDepth: 1 }), { message: 'schema exceeds maximum depth of 1' })
+    const stringify = build(schema, { objectMechanism, maxDepth: 2 })
+    t.assert.equal(stringify({ children: [{ value: 2, extra: true }] }), '{"children":[{"value":2}]}')
+  }
+})
+
 test('walks two schemas that share a location string', (t) => {
   // The pointer of "a/b" is the one a $ref uses for the literal key "a~1b"
   const schema = {

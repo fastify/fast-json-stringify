@@ -140,6 +140,7 @@ function schemaDepthError (maxDepth, name) {
 // What assertObjectDepth reports about the objects it walked
 const HAS_REF = 1
 const HAS_ID = 2
+const NEEDS_REF_WALK = 4
 
 function assertObjectDepth (schema, maxDepth, name) {
   if (typeof schema !== 'object' || schema === null) return 0
@@ -179,6 +180,9 @@ function assertObjectDepth (schema, maxDepth, name) {
       const child = value[key]
       if (key === '$ref' && typeof child === 'string') {
         flags |= HAS_REF
+        if (child !== '#' || depth === 0 || Object.getPrototypeOf(value) !== Object.prototype || Object.keys(value).length !== 1) {
+          flags |= NEEDS_REF_WALK
+        }
       }
       // Primitive values cannot contain cycles or contribute object depth.
       if (typeof child === 'object' && child !== null) {
@@ -712,7 +716,14 @@ function build (schema, options) {
   // Without $ref, json-pointer paths are unique in a tree walk, so no cycle
   // can appear in recursivePaths. Skip the third full-schema traversal.
   if (hasRef) {
-    detectRecursiveSchemas(context, location)
+    // Bare references to the root close a cycle at the current depth.
+    // The schema walk already checked that depth, and all locations have
+    // the generated root ID, so code generation needs no path annotations.
+    if (schemaFlags === HAS_REF && !options.schema) {
+      getRefResolver(context)
+    } else {
+      detectRecursiveSchemas(context, location)
+    }
   }
 
   // objectMechanism: 'native' projects the input into shape-stable scratch
