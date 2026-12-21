@@ -416,6 +416,7 @@ test('walks two schemas that share a location string', (t) => {
     type: 'object',
     definitions: {
       'a/b': { type: 'string' },
+      aliases: { type: 'array', items: [{ $ref: '#/definitions/a~1b' }, { $ref: '#' }, { $ref: '#' }] },
       'a~1b': { type: 'object', properties: { c: { type: 'object', properties: { d: { type: 'string' } } } } }
     },
     properties: {
@@ -424,4 +425,56 @@ test('walks two schemas that share a location string', (t) => {
   }
   t.assert.throws(() => build(schema, { maxDepth: 3 }), { message: 'schema exceeds maximum depth of 3' })
   t.assert.equal(build(schema, { maxDepth: 4 })({ x: { y: { c: { d: 'v' } } } }), '{"x":{"y":{"c":{"d":"v"}}}}')
+})
+
+test('shared definitions combine the depth of the reference and its target', (t) => {
+  const object = properties => ({ type: 'object', properties })
+  const ref = () => ({ $ref: '#/definitions/user' })
+  const schema = {
+    ...object({ user: ref(), friends: { type: 'array', items: ref() } }),
+    definitions: { user: object({ info: object({ id: { type: 'integer' } }) }) }
+  }
+  for (const objectMechanism of ['default', 'native']) {
+    t.assert.throws(() => build(schema, { objectMechanism, maxDepth: 3 }), {
+      message: 'schema exceeds maximum depth of 3'
+    })
+    for (const maxDepth of [4, 11, 12, 100]) {
+      const stringify = build(schema, { objectMechanism, maxDepth })
+      const user = { info: { id: 7, extra: 1 } }
+      t.assert.equal(stringify({ user, friends: [user] }), '{"user":{"info":{"id":7}},"friends":[{"info":{"id":7}}]}')
+    }
+  }
+})
+
+test('a local reference inside definitions still checks the whole chain', (t) => {
+  const definitions = {}
+  for (let i = 0; i < 12; i++) {
+    definitions[i] = {
+      type: 'object',
+      properties: { next: i === 11 ? { type: 'integer' } : { $ref: '#/definitions/' + (i + 1) } }
+    }
+  }
+  const schema = { type: 'object', definitions, properties: { start: { $ref: '#/definitions/0' } } }
+  t.assert.throws(() => build(schema, { maxDepth: 12 }), { message: 'schema exceeds maximum depth of 12' })
+  t.assert.doesNotThrow(() => build(schema, { maxDepth: 13 }))
+})
+
+test('the reference graph visits tuple items and schema dependencies', (t) => {
+  const ref = () => ({ $ref: '#/definitions/label' })
+  const schema = {
+    type: 'object',
+    definitions: { label: { type: 'string' } },
+    properties: {
+      pair: { type: 'array', items: [ref(), ref()] },
+      label: ref()
+    },
+    dependencies: {
+      pair: { properties: { label: ref() } },
+      label: ['pair']
+    }
+  }
+  const stringify = build(schema, { maxDepth: 3 })
+  t.assert.equal(stringify({ pair: ['a', 'b'] }), '{"pair":["a","b"]}')
+  schema.dependencies.pair.properties.label = { $ref: '#/definitions/missing' }
+  t.assert.doesNotThrow(() => build(schema))
 })
