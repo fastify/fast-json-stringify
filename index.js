@@ -881,17 +881,21 @@ function inferTypeByKeyword (schema) {
 }
 
 // A pattern made only of literal characters, optionally anchored at the start,
-// matches exactly when the key contains (or starts with) that text: test it
-// with a string method instead of running the regular expression per key.
-const LITERAL_PATTERN = /^\^?[A-Za-z0-9_-]+$/
+// at the end or at both, matches exactly when the key contains, starts with,
+// ends with or is that text: test it with a string method instead of running
+// the regular expression per key. Escaped punctuation (`\.`) is literal too.
+const LITERAL_PATTERN = /^(\^?)((?:[A-Za-z0-9_ !"#%&',:;<=>@~-]|\\[!-/:-@[-^`{-~])+)(\$?)$/
+// indexed by (anchored at the start) + 2 * (anchored at the end)
+const LITERAL_PATTERN_TESTS = ['.includes(', '.startsWith(', '.endsWith(', ' === (']
 
 function buildPatternTest (pattern, keyVar) {
-  if (LITERAL_PATTERN.test(pattern)) {
-    return pattern[0] === '^'
-      ? `${keyVar}.startsWith(${JSON.stringify(pattern.slice(1))})`
-      : `${keyVar}.includes(${JSON.stringify(pattern)})`
+  const source = pattern.replace(/\\*\//g, '\\/')
+  const literal = LITERAL_PATTERN.exec(source)
+  if (literal !== null) {
+    const text = JSON.stringify(literal[2].replace(/\\(.)/g, '$1'))
+    return `${keyVar}${LITERAL_PATTERN_TESTS[literal[1].length + 2 * literal[3].length]}${text})`
   }
-  return `/${pattern.replace(/\\*\//g, '\\/')}/.test(${keyVar})`
+  return `/${source}/.test(${keyVar})`
 }
 
 // patternProperties keys usually recur between calls: keep their `"key":`
@@ -1898,6 +1902,19 @@ function buildMultiTypeSerializer (context, location, input) {
   return code
 }
 
+// Untyped value: numbers, booleans and null are written directly, with the
+// output of JSON.stringify; the rest goes through it. Strings are left to
+// JSON.stringify: on Bun the string check made strings of 8 characters and
+// more, and arrays, about 15% slower.
+// JSON.stringify returns undefined for undefined, functions and symbols:
+// write null instead, as JSON.stringify does for array items, so the output
+// stays valid JSON.
+// Kept on one line and ending in `?? JSON_STR_NULL`: buildNonNullValueExpression()
+// then puts it in parentheses and the key is appended in the same statement.
+function buildUntypedValue (input) {
+  return `typeof ${input} === 'number' ? (Number.isFinite(${input}) ? '' + ${input} : JSON_STR_NULL) : typeof ${input} === 'boolean' ? (${input} ? 'true' : 'false') : ${input} === null ? JSON_STR_NULL : JSON.stringify(${input}) ?? JSON_STR_NULL`
+}
+
 function buildPlainStringSerializer (input) {
   return `
         if (typeof ${input} !== 'string') {
@@ -1948,10 +1965,7 @@ function buildSingleTypeSerializer (context, location, input) {
       return buildArray(context, location, input)
     }
     case undefined:
-      // JSON.stringify returns undefined for undefined, functions and symbols.
-      // Write null instead, as JSON.stringify does for array items, so the
-      // output stays valid JSON.
-      return `json += JSON.stringify(${input}) ?? JSON_STR_NULL`
+      return `json += ${buildUntypedValue(input)}`
     default:
       throw new Error(`${schema.type} unsupported`)
   }
@@ -2359,7 +2373,7 @@ function buildNonNullValue (context, location, input) {
   let schema = location.schema
 
   if (typeof schema === 'boolean') {
-    return { nullable: false, code: `json += JSON.stringify(${input}) ?? JSON_STR_NULL` }
+    return { nullable: false, code: `json += ${buildUntypedValue(input)}` }
   }
 
   if (schema.$ref) {
