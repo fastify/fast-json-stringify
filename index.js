@@ -141,6 +141,25 @@ function schemaDepthError (maxDepth, name) {
   return new Error(`${prefix}schema exceeds maximum depth of ${maxDepth}`)
 }
 
+const DEFINITION_PREFIX = '#/definitions/'
+
+function recordReference (refs, schema, value, ref, path) {
+  refs.count++
+  if (!refs.simple) return
+  if (value === schema || Object.getPrototypeOf(value) !== Object.prototype || Object.keys(value).length !== 1) {
+    refs.simple = false
+  } else if (ref === '#') {
+    refs.roots++
+  } else if (path[1] === schema.definitions || !ref.startsWith(DEFINITION_PREFIX) ||
+    ref.length === DEFINITION_PREFIX.length || ref.includes('/', DEFINITION_PREFIX.length) ||
+    ref.includes('~') || ref.includes('#', 1) ||
+    !Object.prototype.propertyIsEnumerable.call(schema, 'definitions') ||
+    schema.definitions == null ||
+    !Object.prototype.propertyIsEnumerable.call(schema.definitions, ref.slice(DEFINITION_PREFIX.length))) {
+    refs.simple = false
+  }
+}
+
 function assertObjectDepth (schema, maxDepth, refs, name) {
   if (typeof schema !== 'object' || schema === null) return
 
@@ -174,20 +193,7 @@ function assertObjectDepth (schema, maxDepth, refs, name) {
     for (const key in value) {
       const child = value[key]
       if (key === '$ref' && typeof child === 'string') {
-        refs.count++
-        if (!refs.simple) continue
-        if (depth === 0 || Object.getPrototypeOf(value) !== Object.prototype || Object.keys(value).length !== 1) {
-          refs.simple = false
-        } else if (child === '#') {
-          refs.roots++
-        } else if (path[1] === schema.definitions || !child.startsWith('#/definitions/') ||
-          child.length === '#/definitions/'.length || child.includes('/', '#/definitions/'.length) ||
-          child.includes('~') || child.includes('#', 1) ||
-          !Object.prototype.propertyIsEnumerable.call(schema, 'definitions') ||
-          schema.definitions == null ||
-          !Object.prototype.propertyIsEnumerable.call(schema.definitions, child.slice('#/definitions/'.length))) {
-          refs.simple = false
-        }
+        recordReference(refs, schema, value, child, path)
       }
       // Primitive values cannot contain cycles or contribute object depth.
       if (typeof child === 'object' && child !== null) {
