@@ -103,3 +103,14 @@ test('native mechanism: with largeArrayMechanism json-stringify the output is th
   // large arrays are handed to JSON.stringify as they are
   t.assert.equal(build(cases[0][0], { ...options, objectMechanism: 'native', forceProjection: true })([1, 2, 3]), '[1,2,3]')
 })
+
+test('string-heavy projection skips flat numeric and boolean roots only', t => {
+  const properties = { n: { type: 'number' }, i: { type: 'integer' }, b: { type: 'boolean' } }
+  const schema = { type: 'object', properties, required: ['b', 'n'] }
+  const options = { objectMechanism: 'native', forceProjection: 'string-heavy' }
+  const stringify = build(schema, options)
+  t.assert.equal(stringify({ i: 2, n: 1.5, b: false }), '{"n":1.5,"b":false,"i":2}')
+  t.assert.throws(() => stringify({ n: 0 }), /"b" is required/)
+  const nested = { type: 'object', properties: { child: schema, x: S, y: S, z: S } }
+  t.assert.ok(build(nested, { ...options, mode: 'debug' }).code.includes('asStringValue'))
+})

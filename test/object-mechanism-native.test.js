@@ -1210,3 +1210,14 @@ test('native mechanism: a toJSON inherited by a primitive is called as in the de
   // without a hook a primitive is read as it is, by both mechanisms
   t.assert.deepStrictEqual(run(build(object, { objectMechanism: 'native' }), 'text'), run(build(object), 'text'))
 })
+
+test('native mechanism: required keys keep index order at the array index limit', t => {
+  const properties = { '01': { type: 'integer' }, 4294967294: { type: 'integer' }, 4294967295: { type: 'integer' } }
+  const value = { '01': 1, 4294967294: 2, 4294967295: 3 }
+  for (const required of [['01'], ['4294967295'], ['4294967294'], []]) {
+    const schema = { type: 'object', properties, required }
+    const native = build(schema, { objectMechanism: 'native' })
+    const generated = build(schema, { objectMechanism: 'default' })
+    t.assert.equal(native(value), generated(value))
+  }
+})
