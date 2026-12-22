@@ -113,8 +113,10 @@ const CJSStringifyDate = CJS(dateFormatSchemaCJS)
 const CJSStringifyString = CJS({ type: 'string' })
 
 const FJS = require('..')
+// No option: objectMechanism 'native', the default since fast-json-stringify v8.
 const stringify = FJS(schema)
-const stringifyNative = FJS(schema, { objectMechanism: 'native' })
+// The generated code, the default up to fast-json-stringify v7.
+const stringifyGeneratedCode = FJS(schema, { objectMechanism: 'default' })
 const stringifyArrayDefault = FJS(arraySchema)
 const stringifyArrayJSONStringify = FJS(arraySchema, {
   largeArrayMechanism: 'json-stringify'
@@ -283,8 +285,8 @@ suite.add('fast-json-stringify: obj', function () {
   Buffer.byteLength(stringify(obj))
 })
 
-suite.add('fast-json-stringify [native]: obj', function () {
-  Buffer.byteLength(stringifyNative(obj))
+suite.add('fast-json-stringify [generated code]: obj', function () {
+  Buffer.byteLength(stringifyGeneratedCode(obj))
 })
 
 suite.add('json-accelerator: obj', function () {
@@ -317,10 +319,10 @@ suite.add('compile-json-stringify: date', function () {
 
 for (const { name, schema: responseSchema, input } of apiResponses) {
   const stringifyResponse = FJS(responseSchema)
-  const stringifyResponseNative = FJS(responseSchema, { objectMechanism: 'native' })
+  const stringifyResponseGeneratedCode = FJS(responseSchema, { objectMechanism: 'default' })
   // Check outside the timed loop that the schema preserves the complete response.
   assert.deepStrictEqual(JSON.parse(stringifyResponse(input)), JSON.parse(JSON.stringify(input)))
-  assert.equal(stringifyResponseNative(input), stringifyResponse(input))
+  assert.equal(stringifyResponseGeneratedCode(input), stringifyResponse(input))
 
   suite.add(`JSON.stringify: ${name}`, function () {
     Buffer.byteLength(JSON.stringify(input))
@@ -328,8 +330,8 @@ for (const { name, schema: responseSchema, input } of apiResponses) {
   suite.add(`fast-json-stringify: ${name}`, function () {
     Buffer.byteLength(stringifyResponse(input))
   })
-  suite.add(`fast-json-stringify [native]: ${name}`, function () {
-    Buffer.byteLength(stringifyResponseNative(input))
+  suite.add(`fast-json-stringify [generated code]: ${name}`, function () {
+    Buffer.byteLength(stringifyResponseGeneratedCode(input))
   })
 }
 
