@@ -935,16 +935,6 @@ const KEY_SERIALIZER = `
     }
 `
 
-// True for a value that toJSON() turns into an object, e.g. an ORM document. Its
-// JSON is not a string, even though it can be coerced to one with toString().
-const OBJECT_TO_JSON_TEST = `
-    function hasObjectToJSON (value) {
-      if (typeof value !== 'object' || value === null || value instanceof Date || typeof value.toJSON !== 'function') return false
-      const json = value.toJSON()
-      return typeof json === 'object' && json !== null && !Array.isArray(json)
-    }
-`
-
 function buildExtraObjectPropertiesSerializer (context, location, addComma, objVar) {
   const schema = location.schema
   const propertiesKeys = Object.keys(schema.properties || {})
@@ -1847,6 +1837,16 @@ function buildTupleItemCondition (item, accessor) {
 function generateFuncName (context) {
   return 'anonymous' + context.functionsCounter++
 }
+
+// True for a value that toJSON() turns into an object, e.g. an ORM document. Its
+// JSON is not a string, even though it can be coerced to one with toString().
+const OBJECT_TO_JSON_TEST = `
+    function hasObjectToJSON (value) {
+      if (typeof value !== 'object' || value === null || value instanceof Date || typeof value.toJSON !== 'function') return false
+      const json = value.toJSON()
+      return typeof json === 'object' && json !== null && !Array.isArray(json)
+    }
+`
 
 function buildMultiTypeSerializer (context, location, input) {
   const schema = location.schema
