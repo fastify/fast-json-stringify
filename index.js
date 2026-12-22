@@ -411,6 +411,21 @@ function buildBranchValidation (context, location, input) {
   return buildValidation(context, schemaRef, input)
 }
 
+// True when the schema of an anyOf/oneOf branch accepts strings but not objects.
+function isStringBranch (schema) {
+  const types = [].concat(schema.type)
+  return types.includes('string') && !types.includes('object')
+}
+
+// True when the schema of an anyOf/oneOf branch describes an object, or combines
+// other schemas that may.
+function mayBeObjectBranch (schema) {
+  if (typeof schema === 'boolean') return false
+  if (schema.type !== undefined) return [].concat(schema.type).includes('object')
+  return inferTypeByKeyword(schema) === 'object' ||
+    Boolean(schema.allOf || schema.anyOf || schema.oneOf || schema.if)
+}
+
 function resolveValidatorSchemaRef (context, location) {
   let schemaRef = location.getSchemaRef()
   const schema = location.schema
@@ -483,6 +498,7 @@ function build (schema, options) {
     recursivePaths: new Set(),
     buildingSet: new Set(),
     largeArraySize: 2e4,
+    hasObjectToJSONTest: false,
     largeArrayMechanism: 'default',
     objectMechanism: 'default',
     uid: 0
@@ -602,6 +618,7 @@ function build (schema, options) {
     const JSON_STR_EMPTY_STRING = JSON_STR_QUOTE + JSON_STR_QUOTE
     const JSON_STR_NULL = 'null'
     ${[...context.validatorFunctions.values()].map((name) => `let ${name}`).join('\n    ')}
+    ${context.hasObjectToJSONTest ? OBJECT_TO_JSON_TEST : ''}
   `
 
   // If we have only the invocation of the 'anonymous0' function, we would
@@ -1564,9 +1581,25 @@ function generateFuncName (context) {
   return 'anonymous' + context.functionsCounter++
 }
 
+// True for a value that toJSON() turns into an object, e.g. an ORM document. Its
+// JSON is not a string, even though it can be coerced to one with toString().
+const OBJECT_TO_JSON_TEST = `
+    function hasObjectToJSON (value) {
+      if (typeof value !== 'object' || value === null || value instanceof Date || typeof value.toJSON !== 'function') return false
+      const json = value.toJSON()
+      return typeof json === 'object' && json !== null && !Array.isArray(json)
+    }
+`
+
 function buildMultiTypeSerializer (context, location, input) {
   const schema = location.schema
   const types = [...schema.type].sort(t1 => t1 === 'null' ? -1 : 1)
+
+  // An object whose toJSON() returns an object is left to the object type.
+  const stringIndex = types.indexOf('string')
+  const objectAfterString = stringIndex !== -1 && types.indexOf('object') > stringIndex
+  if (objectAfterString) context.hasObjectToJSONTest = true
+  const toJSONTest = objectAfterString ? ` && !hasObjectToJSON(${input})` : ''
 
   let code = ''
 
@@ -1593,7 +1626,7 @@ function buildMultiTypeSerializer (context, location, input) {
             (
               typeof ${input} === "object" &&
               typeof ${input}.toString === "function" &&
-              ${input}.toString !== Object.prototype.toString
+              ${input}.toString !== Object.prototype.toString${toJSONTest}
             )
           ) {
             ${nestedResult}
@@ -1875,15 +1908,21 @@ function buildOneOf (context, location, input) {
 
   let code = ''
 
+  const branches = new Array(oneOfs.length)
+  let lastObjectBranch = -1
+
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
     const optionLocation = oneOfsLocation.getPropertyLocation(index)
     const optionSchema = optionLocation.schema
 
     let nestedResult
+    let stringBranch
     if (typeof optionSchema.$ref === 'string') {
       // resolveRef merges the option's own sibling keywords (memoized by
       // content), so the location it returns is stable across clones.
       const resolvedLocation = resolveRef(context, optionLocation)
+      stringBranch = isStringBranch(resolvedLocation.schema)
+      if (mayBeObjectBranch(resolvedLocation.schema)) lastObjectBranch = index
       let mergedLocation = resolvedLocation
       if (!withoutIsEmpty) {
         // Keyed by content, not by identity: the option is cloned on every
@@ -1907,6 +1946,8 @@ function buildOneOf (context, location, input) {
       }
       nestedResult = buildValue(context, mergedLocation, input)
     } else {
+      stringBranch = isStringBranch(optionSchema)
+      if (mayBeObjectBranch(optionSchema)) lastObjectBranch = index
       let mergedSchemaId = context.mergedSchemasIds.get(optionSchema)
       let mergedLocation = null
       if (mergedSchemaId) {
@@ -1924,12 +1965,35 @@ function buildOneOf (context, location, input) {
       nestedResult = buildValue(context, mergedLocation, input)
     }
 
+    branches[index] = {
+      stringBranch,
+      condition: buildBranchValidation(context, optionLocation, input),
+      nestedResult
+    }
+  }
+
+  // The validator accepts any object with toJSON for a string. When toJSON()
+  // returns an object, the object branches come first: a string branch before
+  // them is only tried again, at the end, when none of them is valid.
+  let fallback = ''
+  for (let index = 0; index < branches.length; index++) {
+    const { stringBranch, condition, nestedResult } = branches[index]
+    const deferred = stringBranch && index < lastObjectBranch
     code += `
-      ${index === 0 ? 'if' : 'else if'}(${buildBranchValidation(context, optionLocation, input)}) {
+      ${index === 0 ? 'if' : 'else if'}(${deferred ? `!hasObjectToJSON(${input}) && (${condition})` : condition}) {
         ${nestedResult}
       }
     `
+    if (deferred) {
+      context.hasObjectToJSONTest = true
+      fallback += `
+      else if(${condition}) {
+        ${nestedResult}
+      }
+    `
+    }
   }
+  code += fallback
 
   code += `
     else throw new TypeError(${JSON.stringify(`The value of '${getSafeSchemaRef(context, location)}' does not match schema definition.`)})
