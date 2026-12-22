@@ -202,3 +202,16 @@ test('required numbers', (t) => {
     })
   }, { message: 'The value "aaa" cannot be converted to an integer.' })
 })
+
+test('wide objects preserve property order within required and optional groups', t => {
+  const keys = Array.from({ length: 120 }, (_, i) => 'key' + i)
+  const properties = Object.fromEntries(keys.map(key => [key, { type: 'number' }]))
+  const value = Object.fromEntries(keys.map((key, i) => [key, i]))
+  for (const required of [[], keys.slice().reverse(), ['key99', 'key1']]) {
+    const stringify = build({ type: 'object', properties, required })
+    const expected = keys.filter(key => required.includes(key)).concat(keys.filter(key => !required.includes(key)))
+    t.assert.deepEqual(Object.keys(JSON.parse(stringify(value))), expected)
+  }
+  const missing = build({ type: 'object', properties, required: ['other'] })
+  t.assert.throws(() => missing(value), /"other" is required/)
+})
