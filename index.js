@@ -1267,12 +1267,25 @@ function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
     const literal = keyColon + JSON.parse(expression)
     return `json += ${commaFlag} ? ${JSON.stringify(',' + literal)} : ((${commaFlag} = true), ${JSON.stringify('{' + literal)})`
   }
+  return appendOptionalExpression(commaFlag, commaPrefix, openPrefix, expression)
+}
+
+function appendOptionalExpression (commaFlag, commaPrefix, openPrefix, expression) {
   return `if (${commaFlag}) {
               json = json + ${commaPrefix} + ${expression}
             } else {
               ${commaFlag} = true
               json = json + ${openPrefix} + ${expression}
             }`
+}
+
+// Plain numbers and integers need no location or branch dispatch. Keep the
+// same conversion functions as buildSingleTypeSerializer, including rounding.
+function numericPropertyExpression (schema, input) {
+  if ((schema.type !== 'number' && schema.type !== 'integer') || schema.$ref || schema.nullable === true ||
+      schema.const !== undefined || schema.anyOf !== undefined || schema.oneOf !== undefined ||
+      schema.allOf !== undefined || schema.if !== undefined) return null
+  return schema.type === 'number' ? `asNumber(${input})` : `asInteger(${input})`
 }
 
 function buildInnerObject (context, location, objVar, isReturnForm) {
@@ -1324,29 +1337,31 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
     // comma into their key prefix the same way, cutting one append per property.
     for (let i = 0; i < propertiesKeys.length; i++) {
       const key = propertiesKeys[i]
-      const propertyLocation = propertiesLocation.getPropertyLocation(key)
-
-      let resolvedLocation = propertyLocation
-      if (propertyLocation.schema.$ref) {
-        resolvedLocation = resolveRef(context, propertyLocation)
-      }
-
+      const prop = schema.properties[key]
       const sanitizedKey = JSON.stringify(key)
-      const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
-      const defaultValue = resolvedLocation.schema.default
+      const value = `v${context.uid++}`
       const isRequired = i < requiredCount
       const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
+      let defaultValue
+      let append
 
-      code += isPlainStringSchema(resolvedLocation.schema)
-        ? `
+      const numeric = numericPropertyExpression(prop, value)
+      if (numeric !== null) {
+        defaultValue = prop.default
+        append = `json = json + ${JSON.stringify(keyPrefix)} + ${numeric}`
+      } else {
+        const propertyLocation = propertiesLocation.getPropertyLocation(key, prop)
+        const resolved = prop.$ref ? resolveRef(context, propertyLocation) : propertyLocation
+        defaultValue = resolved.schema.default
+        append = isPlainStringSchema(resolved.schema)
+          ? buildStringValue(resolved.schema, value, (text) => JSON.stringify(keyPrefix + text))
+          : buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolved, value), value)
+      }
+
+      code += `
       const ${value} = ${objVar}[${sanitizedKey}]
       if (${value} !== undefined) {
-        ${buildStringValue(resolvedLocation.schema, value, (text) => JSON.stringify(keyPrefix + text))}
-      }`
-        : `
-      const ${value} = ${objVar}[${sanitizedKey}]
-      if (${value} !== undefined) {
-        ${buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolvedLocation, value), value)}
+        ${append}
       }`
 
       if (defaultValue !== undefined) {
@@ -1379,36 +1394,40 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
     }
 
     for (const key of propertiesKeys) {
-      let propertyLocation = propertiesLocation.getPropertyLocation(key)
-      if (propertyLocation.schema.$ref) {
-        propertyLocation = resolveRef(context, propertyLocation)
-      }
-
+      const prop = schema.properties[key]
       const sanitizedKey = JSON.stringify(key)
-      const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
-      const defaultValue = propertyLocation.schema.default
+      const value = `v${context.uid++}`
       const keyColon = sanitizedKey + ':'
-      const prefixExpr = (text) => needsRuntimeComma
-        ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
-        : JSON.stringify('{' + text)
-      // buildNonNullValue() may rewrite the schema: only run it when needed.
-      const addProperty = () => {
-        const propertyValue = buildNonNullValue(context, propertyLocation, value)
-        return needsRuntimeComma
-          ? buildOptionalPropertyAppend(`addComma_${localUid}`, keyColon, propertyValue, value)
-          : buildPropertyAppend(JSON.stringify('{' + keyColon), propertyValue, value)
+      const commaFlag = `addComma_${localUid}`
+      const numeric = numericPropertyExpression(prop, value)
+      let defaultValue
+      let append
+      if (numeric !== null) {
+        defaultValue = prop.default
+        const open = JSON.stringify('{' + keyColon)
+        append = needsRuntimeComma
+          ? appendOptionalExpression(commaFlag, JSON.stringify(',' + keyColon), open, numeric)
+          : `json = json + ${open} + ${numeric}`
+      } else {
+        const propertyLocation = propertiesLocation.getPropertyLocation(key, prop)
+        const resolved = prop.$ref ? resolveRef(context, propertyLocation) : propertyLocation
+        defaultValue = resolved.schema.default
+        if (isPlainStringSchema(resolved.schema)) {
+          append = buildStringValue(resolved.schema, value, text => needsRuntimeComma
+            ? `(${commaFlag} ? ${JSON.stringify(',' + keyColon + text)} : ((${commaFlag} = true), ${JSON.stringify('{' + keyColon + text)}))`
+            : JSON.stringify('{' + keyColon + text))
+        } else {
+          const propertyValue = buildNonNullValue(context, resolved, value)
+          append = needsRuntimeComma
+            ? buildOptionalPropertyAppend(commaFlag, keyColon, propertyValue, value)
+            : buildPropertyAppend(JSON.stringify('{' + keyColon), propertyValue, value)
+        }
       }
 
-      code += isPlainStringSchema(propertyLocation.schema)
-        ? `
+      code += `
           const ${value} = ${objVar}[${sanitizedKey}]
           if (${value} !== undefined) {
-            ${buildStringValue(propertyLocation.schema, value, (text) => prefixExpr(keyColon + text))}
-          }`
-        : `
-          const ${value} = ${objVar}[${sanitizedKey}]
-          if (${value} !== undefined) {
-            ${addProperty()}
+            ${append}
           }`
 
       if (defaultValue !== undefined) {
