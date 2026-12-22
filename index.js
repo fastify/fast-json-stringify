@@ -621,9 +621,6 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   // toJSON itself, so before a validator call the test only lets objects in.
   if (types.has('string') && !types.has('object')) types.add(typeOnly ? 'toJSON' : 'object')
 
-  const schemaRef = getValidatorSchemaRef(context, location)
-  context.validatorSchemaRefs.add(schemaRef)
-  const name = getValidatorName(context, schemaRef)
   let typeTest = ''
   for (const type of types) {
     if (typeTest !== '') typeTest += ' || '
@@ -631,6 +628,13 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
     if (type === 'string' && formatPrecheck) typeTest += ` && ${input}.length >= 20`
   }
 
+  // A bare type test already performs the entire check. Keep the validator
+  // references for debug, standalone and explicitly precompiled builds.
+  if (typeOnly && !context.options.mode && !context.options.compileValidators) return `(${typeTest})`
+
+  const schemaRef = getValidatorSchemaRef(context, location)
+  context.validatorSchemaRefs.add(schemaRef)
+  const name = getValidatorName(context, schemaRef)
   return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
 }
 
