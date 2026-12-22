@@ -1985,6 +1985,14 @@ const OBJECT_TO_JSON_TEST = `
 
 function buildMultiTypeSerializer (context, location, input) {
   const schema = location.schema
+  // A number/null union still rejects non-numbers, unlike nullable: true.
+  const pair = schema.type
+  if (pair.length === 2 && ((pair[0] === 'number' && pair[1] === 'null') ||
+      (pair[0] === 'null' && pair[1] === 'number'))) {
+    return `if (${input} == null) json += JSON_STR_NULL
+      else if (typeof ${input} === 'number') json += asNumber(${input})
+      else throw new TypeError(${JSON.stringify(`The value of '${getSafeSchemaRef(context, location)}' does not match schema definition.`)})`
+  }
   const types = [...schema.type].sort(t1 => t1 === 'null' ? -1 : 1)
 
   // An object whose toJSON() returns an object is left to the object type.
