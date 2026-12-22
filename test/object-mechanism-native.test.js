@@ -1221,3 +1221,19 @@ test('native mechanism: required keys keep index order at the array index limit'
     t.assert.equal(native(value), generated(value))
   }
 })
+
+test('native mechanism: primitive fields do not shift error paths for unions and arrays', t => {
+  const schema = {
+    type: 'object',
+    properties: {
+      n: { type: 'number' },
+      'a/b': { type: ['boolean', 'null'] },
+      'x~y': { type: 'array', items: { type: 'integer' } }
+    }
+  }
+  const native = build(schema, { objectMechanism: 'native' })
+  const generated = build(schema, { objectMechanism: 'default' })
+  for (const value of [{ n: 1, 'a/b': 2 }, { n: 2, 'x~y': false }]) {
+    t.assert.deepStrictEqual(run(native, value), run(generated, value))
+  }
+})
