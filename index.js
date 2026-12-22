@@ -156,6 +156,17 @@ function loadBuildProjection () {
   return buildProjection || (buildProjection = require('./lib/projection').buildProjection)
 }
 
+// The string-heavy tier cannot project a flat object of numbers and
+// booleans. Rule it out before loading the projection compiler.
+function hasOnlyNumericOrBooleanProperties (schema) {
+  if (schema.type !== 'object' || !schema.properties || schema.$ref) return false
+  for (const key of Object.keys(schema.properties)) {
+    const prop = schema.properties[key]
+    if (prop.$ref || (prop.type !== 'number' && prop.type !== 'integer' && prop.type !== 'boolean')) return false
+  }
+  return true
+}
+
 function getMaxDepth (options) {
   const maxDepth = options.maxDepth === undefined ? DEFAULT_MAX_DEPTH : options.maxDepth
   if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > DEFAULT_MAX_DEPTH) {
@@ -818,7 +829,8 @@ function build (schema, options) {
   // applies the schema, so the two cannot give the same output: with that
   // mechanism arrays are not projectable (projectArrays), and a schema that
   // contains one is left to the string codegen below.
-  if (context.objectMechanism === 'native' && projectionTier !== 0) {
+  if (context.objectMechanism === 'native' && projectionTier !== 0 &&
+      (projectionTier !== 1 || !hasOnlyNumericOrBooleanProperties(schema))) {
     projection = loadBuildProjection()(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
