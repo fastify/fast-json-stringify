@@ -748,6 +748,16 @@ function buildPatternTest (pattern, keyVar) {
   return `/${pattern.replace(/\\*\//g, '\\/')}/.test(${keyVar})`
 }
 
+// True for a `false` schema, or a $ref to one: no value is valid against it.
+// A $ref with siblings is not resolved here, as that would merge it once more.
+function isFalseSchema (context, location) {
+  const schema = location.schema
+  if (schema?.$ref && Object.keys(schema).length === 1) {
+    location = resolveRef(context, location)
+  }
+  return location.schema === false
+}
+
 function buildExtraObjectPropertiesSerializer (context, location, addComma, objVar) {
   const schema = location.schema
   const propertiesKeys = Object.keys(schema.properties || {})
@@ -770,6 +780,13 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
     for (const propertyKey in patternPropertiesSchema) {
       const propertyLocation = patternPropertiesLocation.getPropertyLocation(propertyKey)
 
+      if (isFalseSchema(context, propertyLocation)) {
+        code += `
+        if (${buildPatternTest(propertyKey, 'key')}) continue
+      `
+        continue
+      }
+
       code += `
         if (${buildPatternTest(propertyKey, 'key')}) {
           ${addComma}
@@ -787,9 +804,8 @@ function buildExtraObjectPropertiesSerializer (context, location, addComma, objV
   // `additionalProperties: false` means every property that is not declared in
   // `properties` nor matched by `patternProperties` is dropped, so no branch is
   // emitted for it. Without this guard the `false` schema reaches buildValue,
-  // which serializes any boolean schema with `JSON.stringify(value)` and lets
-  // the property through.
-  if (additionalPropertiesSchema !== undefined && additionalPropertiesSchema !== false) {
+  // which throws instead of dropping the property.
+  if (additionalPropertiesSchema !== undefined && !isFalseSchema(context, additionalPropertiesLocation)) {
     // The key is a string like any other: its quotes are written with the
     // comma before it and with the colon after it (see STRING_WRITER).
     const { quote, write, close } = STRING_WRITER
@@ -907,8 +923,11 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
   const propertiesLocation = location.getPropertyLocation('properties')
   const requiredProperties = schema.required || []
 
-  // Should serialize required properties first
-  const propertiesKeys = Object.keys(schema.properties || {}).sort(
+  // Should serialize required properties first. A property whose schema is
+  // `false` is never written.
+  const propertiesKeys = Object.keys(schema.properties || {}).filter(
+    (key) => !isFalseSchema(context, propertiesLocation.getPropertyLocation(key))
+  ).sort(
     (key1, key2) => {
       const required1 = requiredProperties.includes(key1)
       const required2 = requiredProperties.includes(key2)
@@ -1257,7 +1276,11 @@ function buildArray (context, location, input) {
   const schema = location.schema
 
   let itemsLocation = location.getPropertyLocation('items')
-  itemsLocation.schema = itemsLocation.schema || {}
+  // `items: false` next to `prefixItems` only closes the tuple. `prefixItems` is
+  // not supported, so its items are still written as they are.
+  if (!itemsLocation.schema && (itemsLocation.schema !== false || schema.prefixItems !== undefined)) {
+    itemsLocation.schema = {}
+  }
 
   if (itemsLocation.schema.$ref) {
     itemsLocation = resolveRef(context, itemsLocation)
@@ -2014,13 +2037,18 @@ function buildIfThenElse (context, location, input) {
 function buildValue (context, location, input) {
   let schema = location.schema
 
-  if (typeof schema === 'boolean') {
-    return `json += JSON.stringify(${input})`
-  }
-
   if (schema.$ref) {
     location = resolveRef(context, location)
     schema = location.schema
+  }
+
+  // Nothing is valid against `false`: fail instead of writing the raw value.
+  if (schema === false) {
+    return `throw new TypeError(${JSON.stringify(`The value of '${getSafeSchemaRef(context, location)}' does not match schema definition.`)})`
+  }
+
+  if (schema === true) {
+    return `json += JSON.stringify(${input})`
   }
 
   if (schema.allOf) {
