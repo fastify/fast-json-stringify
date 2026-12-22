@@ -1280,21 +1280,25 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
   let code = ''
 
   if (requiredProperties.length > 0) {
-    // Compact required keys in place, retaining declaration order in both
-    // groups. Only undeclared required keys need separate presence checks.
-    const missing = new Set(requiredProperties)
+    // Compact required keys in place, preserving declaration order in both
+    // groups. Keep the set intact instead of deleting a key on every match.
+    const required = new Set(requiredProperties)
     const optional = []
     for (const key of propertiesKeys) {
-      if (missing.delete(key)) propertiesKeys[requiredCount++] = key
+      if (required.has(key)) propertiesKeys[requiredCount++] = key
       else optional.push(key)
     }
     for (let i = 0; i < optional.length; i++) {
       propertiesKeys[requiredCount + i] = optional[i]
     }
 
-    for (const key of missing) {
-      const sanitizedKey = JSON.stringify(key)
-      code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
+    if (requiredCount !== required.size) {
+      const declared = new Set(propertiesKeys)
+      for (const key of required) {
+        if (declared.has(key)) continue
+        const sanitizedKey = JSON.stringify(key)
+        code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
+      }
     }
   }
 

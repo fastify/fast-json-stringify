@@ -215,3 +215,14 @@ test('wide objects preserve property order within required and optional groups',
   const missing = build({ type: 'object', properties, required: ['other'] })
   t.assert.throws(() => missing(value), /"other" is required/)
 })
+
+test('undeclared required keys are checked in order alongside declared keys', t => {
+  const stringify = build({
+    type: 'object',
+    properties: { n: { type: 'number', default: 1 } },
+    required: ['z', 'n', 'a']
+  })
+  t.assert.throws(() => stringify({}), /"z" is required/)
+  t.assert.throws(() => stringify({ z: 0 }), /"a" is required/)
+  t.assert.equal(stringify({ z: 0, a: false }), '{"n":1}')
+})
