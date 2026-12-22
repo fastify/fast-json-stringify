@@ -7,9 +7,9 @@
 
 __fast-json-stringify__ serializes JSON payloads described by a JSON Schema: undeclared properties are stripped, types are coerced and formats applied, so the output is exactly what the schema declares. How fast it is relative to `JSON.stringify()` depends on the Node.js version:
 
-- On Node.js 24 and older, the generated code is faster than `JSON.stringify()` on short strings and dates and slower on objects: about 1.3x slower on a three-property object, 2-3x slower on realistic API responses.
-- On Node.js 25+, V8 ships a `JSON.stringify()` fast path that no JavaScript code can beat on plain data. With [`objectMechanism: 'native'`](#objectmechanism), the default since fast-json-stringify v8, the serializer delegates to that fast path while still applying the schema, serializing within 2-16% of a bare `JSON.stringify()` on plain objects, and several times faster than it when the input carries `Date` values or properties that the schema does not declare (the extra columns of an ORM entity, for instance): `JSON.stringify()` leaves its fast path and serializes them, the schema strips them. See [when to use it](#objectmechanism).
-
+- On Node.js 25+, V8 ships a `JSON.stringify()` fast path that no JavaScript code can beat on plain data. With [`objectMechanism: 'native'`](#objectmechanism), the default since fast-json-stringify v8, the serializer delegates to that fast path while still applying the schema. On Node.js 26 it serializes the plain objects of the benchmark below within 4-10% of a bare `JSON.stringify()`, and 1.3-1.9x faster than the generated code (`objectMechanism: 'default'`).
+- On Node.js 24 there is no such fast path, and the same mechanism is used only for the schemas made mostly of strings. On the API responses of the benchmark below it is within 4-6% of `JSON.stringify()` and 1.7-2.7x faster than the generated code (`objectMechanism: 'default'`).
+- On both, it is several times faster than `JSON.stringify()` when the input carries `Date` values, and 1.8-2.1x faster when half of its properties are not declared by the schema (the extra columns of an ORM entity, for instance): `JSON.stringify()` serializes them, the schema strips them. See [when to use it](#objectmechanism).
 
 ### How it works
 
@@ -17,104 +17,111 @@ fast-json-stringify requires a [JSON Schema Draft 7](https://json-schema.org/spe
 
 ##### Benchmarks
 
-**Node.js 26** (`v26.12.0`, fast-json-stringify 7.3.5), machine `Apple Silicon, macOS`. `fast-json-stringify [native]` is `objectMechanism: 'native'`:
+**Node.js 26** (`v26.15.1`, fast-json-stringify 8.0.1), machine `Apple Silicon, macOS`. `fast-json-stringify` without a label is the default of v8, [`objectMechanism: 'native'`](#objectmechanism); `[generated code]` is `objectMechanism: 'default'`, the mechanism of v7. On the array rows `[default]` and `[json-stringify]` are the two values of [`largeArrayMechanism`](#largearrays):
 
 ```
-AJV creation and first stringify x 7,502,118 ops/sec ±0.45% (7249640 runs sampled)
-json-accelerator creation and first stringify x 1,263,084 ops/sec ±2.30% (1229682 runs sampled)
-compile-json-stringify creation and first stringify x 714,957 ops/sec ±0.26% (700461 runs sampled)
-fast-json-stringify creation and first stringify x 118,538 ops/sec ±0.69% (111943 runs sampled)
-JSON.stringify array x 29,428 ops/sec ±0.27% (29069 runs sampled)
-fast-json-stringify [default] array x 10,645 ops/sec ±0.38% (10486 runs sampled)
-fast-json-stringify [json-stringify] array x 10,641 ops/sec ±0.37% (10486 runs sampled)
-json-accelerator array x 10,285 ops/sec ±0.40% (10119 runs sampled)
-compile-json-stringify array x 9,536 ops/sec ±0.38% (9405 runs sampled)
-AJV array x 9,058 ops/sec ±0.51% (8861 runs sampled)
-fast-json-stringify [json-stringify] large array x 1,382 ops/sec ±0.41% (1376 runs sampled)
-JSON.stringify large array x 1,371 ops/sec ±0.46% (1364 runs sampled)
-fast-json-stringify [default] large array x 496 ops/sec ±3.09% (465 runs sampled)
-compile-json-stringify large array x 432 ops/sec ±1.25% (426 runs sampled)
-AJV large array x 372 ops/sec ±4.04% (332 runs sampled)
-fast-json-stringify long string x 63,760 ops/sec ±0.08% (63551 runs sampled)
-JSON.stringify long string x 63,415 ops/sec ±0.10% (63066 runs sampled)
-json-accelerator long string x 62,846 ops/sec ±0.19% (62280 runs sampled)
-compile-json-stringify long string x 61,975 ops/sec ±0.15% (61243 runs sampled)
-AJV long string x 28,146 ops/sec ±0.13% (27970 runs sampled)
-compile-json-stringify short string x 23,022,913 ops/sec ±0.05% (22111249 runs sampled)
-JSON.stringify short string x 21,723,683 ops/sec ±0.59% (19993757 runs sampled)
-json-accelerator short string x 21,707,301 ops/sec ±1.86% (19787846 runs sampled)
-fast-json-stringify short string x 21,638,305 ops/sec ±1.59% (19745443 runs sampled)
-AJV short string x 15,821,850 ops/sec ±4.40% (13672118 runs sampled)
-JSON.stringify obj x 13,866,829 ops/sec ±1.20% (12601821 runs sampled)
-fast-json-stringify [native] obj x 13,563,393 ops/sec ±4.20% (12292389 runs sampled)
-fast-json-stringify obj x 7,952,375 ops/sec ±0.14% (7846666 runs sampled)
-json-accelerator obj x 7,793,437 ops/sec ±0.28% (7602119 runs sampled)
-AJV obj x 7,558,615 ops/sec ±3.23% (7022145 runs sampled)
-compile-json-stringify obj x 7,321,680 ops/sec ±4.99% (6868015 runs sampled)
-fast-json-stringify date x 2,388,475 ops/sec ±0.05% (2376821 runs sampled)
-json-accelerate date x 2,382,662 ops/sec ±2.54% (2319591 runs sampled)
-JSON.stringify date x 1,691,933 ops/sec ±0.04% (1686490 runs sampled)
-compile-json-stringify date x 1,691,225 ops/sec ±0.06% (1682910 runs sampled)
-JSON.stringify user profile response x 860,216 ops/sec ±0.43% (849697 runs sampled)
-fast-json-stringify [native] user profile response x 814,035 ops/sec ±0.08% (810499 runs sampled)
-fast-json-stringify user profile response x 511,317 ops/sec ±0.04% (509913 runs sampled)
-JSON.stringify order response x 116,554 ops/sec ±0.07% (116189 runs sampled)
-fast-json-stringify [native] order response x 110,042 ops/sec ±0.13% (109666 runs sampled)
-fast-json-stringify order response x 84,933 ops/sec ±0.10% (84579 runs sampled)
-JSON.stringify paginated products response x 16,299 ops/sec ±0.15% (16273 runs sampled)
-fast-json-stringify [native] paginated products response x 15,511 ops/sec ±0.06% (15496 runs sampled)
-fast-json-stringify paginated products response x 10,584 ops/sec ±0.20% (10531 runs sampled)
+AJV creation and first stringify x 7,758,516 ops/sec ±1.25% (7489639 runs sampled)
+json-accelerator creation and first stringify x 1,258,692 ops/sec ±3.21% (1222045 runs sampled)
+compile-json-stringify creation and first stringify x 741,399 ops/sec ±0.20% (729236 runs sampled)
+fast-json-stringify creation and first stringify x 152,950 ops/sec ±3.02% (140012 runs sampled)
+JSON.stringify array x 29,847 ops/sec ±2.46% (28789 runs sampled)
+fast-json-stringify [default] array x 26,387 ops/sec ±0.17% (26180 runs sampled)
+fast-json-stringify [json-stringify] array x 10,597 ops/sec ±0.43% (10412 runs sampled)
+json-accelerator array x 9,963 ops/sec ±0.98% (9667 runs sampled)
+compile-json-stringify array x 9,848 ops/sec ±2.74% (9431 runs sampled)
+AJV array x 9,466 ops/sec ±0.53% (9244 runs sampled)
+fast-json-stringify [json-stringify] large array x 1,363 ops/sec ±4.03% (1327 runs sampled)
+JSON.stringify large array x 1,357 ops/sec ±2.51% (1325 runs sampled)
+fast-json-stringify [default] large array x 1,230 ops/sec ±0.72% (1216 runs sampled)
+compile-json-stringify large array x 453 ops/sec ±1.28% (446 runs sampled)
+AJV large array x 381 ops/sec ±4.70% (333 runs sampled)
+JSON.stringify long string x 63,521 ops/sec ±0.11% (63236 runs sampled)
+json-accelerator long string x 63,483 ops/sec ±0.15% (63170 runs sampled)
+compile-json-stringify long string x 63,050 ops/sec ±3.11% (61310 runs sampled)
+fast-json-stringify long string x 62,980 ops/sec ±2.67% (61484 runs sampled)
+AJV long string x 28,521 ops/sec ±0.11% (28423 runs sampled)
+compile-json-stringify short string x 24,170,717 ops/sec ±2.15% (26021992 runs sampled)
+JSON.stringify short string x 23,792,559 ops/sec ±1.60% (23758059 runs sampled)
+fast-json-stringify short string x 23,769,388 ops/sec ±2.88% (23406869 runs sampled)
+json-accelerator short string x 23,758,897 ops/sec ±3.17% (23326828 runs sampled)
+AJV short string x 15,533,366 ops/sec ±2.19% (13729290 runs sampled)
+JSON.stringify obj x 16,091,805 ops/sec ±0.63% (14282402 runs sampled)
+fast-json-stringify obj x 14,580,415 ops/sec ±0.60% (13284704 runs sampled)
+compile-json-stringify obj x 10,729,865 ops/sec ±3.15% (9990595 runs sampled)
+json-accelerator obj x 8,601,657 ops/sec ±3.57% (7988118 runs sampled)
+fast-json-stringify [generated code] obj x 7,817,429 ops/sec ±3.84% (7557980 runs sampled)
+AJV obj x 7,738,614 ops/sec ±3.39% (7321135 runs sampled)
+fast-json-stringify date x 11,297,211 ops/sec ±2.38% (10804747 runs sampled)
+json-accelerate date x 10,848,335 ops/sec ±2.55% (10230368 runs sampled)
+JSON.stringify date x 1,715,104 ops/sec ±2.87% (1671487 runs sampled)
+compile-json-stringify date x 1,710,552 ops/sec ±3.81% (1670042 runs sampled)
+JSON.stringify user profile response x 853,418 ops/sec ±2.38% (830450 runs sampled)
+fast-json-stringify user profile response x 820,695 ops/sec ±0.07% (817102 runs sampled)
+fast-json-stringify [generated code] user profile response x 503,575 ops/sec ±0.10% (500603 runs sampled)
+JSON.stringify order response x 119,895 ops/sec ±1.43% (117767 runs sampled)
+fast-json-stringify order response x 114,162 ops/sec ±0.17% (113782 runs sampled)
+fast-json-stringify [generated code] order response x 85,409 ops/sec ±3.95% (82983 runs sampled)
+JSON.stringify paginated products response x 17,081 ops/sec ±0.06% (17065 runs sampled)
+fast-json-stringify paginated products response x 16,099 ops/sec ±2.26% (15729 runs sampled)
+fast-json-stringify [generated code] paginated products response x 10,659 ops/sec ±0.15% (10624 runs sampled)
 ```
 
-The benchmark above only uses plain objects. On an ORM-like payload (a seven-property object that also carries two properties and a `Date` that the schema does not declare, measured in [#906](https://github.com/fastify/fast-json-stringify/pull/906)) `objectMechanism: 'native'` runs at 4.28M ops/sec against 575k for `JSON.stringify`, about 7x faster, and `JSON.stringify` also emits the undeclared properties. Since v7.3.9 `Date` values that the schema declares as `format: date-time` are faster too (see [when to use it](#objectmechanism)).
+The three API responses above are plain objects. Two cases where the input is not plain, on a list of 50 objects (same Node.js versions, same machine, fast-json-stringify 8.0.1):
 
-**Node.js 24** (`v24.22.0`, fast-json-stringify 7.3.5), same machine. Without the V8 fast path `objectMechanism: 'native'` is a no-op, so `[native]` matches the default:
+| List of 50 objects | fast-json-stringify against `JSON.stringify` on Node.js 26 | fast-json-stringify against `JSON.stringify` on Node.js 24 |
+|---|---|---|
+| Each object carries four properties that the schema does not declare, next to the four declared ones | 1.77x faster | 2.11x faster |
+| Each object has `Date` values in properties declared as `format: date-time` | 6.61x faster | 5.31x faster |
+
+In the first case `JSON.stringify` also writes the undeclared properties, the schema strips them.
+
+**Node.js 24** (`v24.24.0`, fast-json-stringify 8.0.1), same machine. V8 has no `JSON.stringify` fast path here, and `objectMechanism: 'native'` is used only for the schemas made mostly of strings, such as the three API responses (see [where the projection is used](#objectmechanism)):
 
 ```
-AJV creation and first stringify x 7,999,102 ops/sec ±0.10% (7869618 runs sampled)
-json-accelerator creation and first stringify x 929,052 ops/sec ±6.69% (885518 runs sampled)
-compile-json-stringify creation and first stringify x 280,806 ops/sec ±0.11% (278793 runs sampled)
-fast-json-stringify creation and first stringify x 81,224 ops/sec ±0.41% (79266 runs sampled)
-JSON.stringify array x 15,390 ops/sec ±0.12% (15359 runs sampled)
-fast-json-stringify [default] array x 12,025 ops/sec ±0.29% (11912 runs sampled)
-AJV array x 10,402 ops/sec ±0.32% (10296 runs sampled)
-compile-json-stringify array x 10,227 ops/sec ±0.27% (10150 runs sampled)
-json-accelerator array x 9,452 ops/sec ±0.26% (9386 runs sampled)
-fast-json-stringify [json-stringify] array x 7,331 ops/sec ±0.24% (7292 runs sampled)
-fast-json-stringify [json-stringify] large array x 716 ops/sec ±0.53% (714 runs sampled)
-JSON.stringify large array x 713 ops/sec ±0.63% (710 runs sampled)
-fast-json-stringify [default] large array x 547 ops/sec ±0.63% (545 runs sampled)
-AJV large array x 468 ops/sec ±1.21% (463 runs sampled)
-compile-json-stringify large array x 454 ops/sec ±1.60% (444 runs sampled)
-json-accelerator long string x 50,592 ops/sec ±0.09% (50449 runs sampled)
-fast-json-stringify long string x 50,122 ops/sec ±0.08% (49965 runs sampled)
-JSON.stringify long string x 50,105 ops/sec ±0.09% (49933 runs sampled)
-compile-json-stringify long string x 50,013 ops/sec ±0.07% (49909 runs sampled)
-AJV long string x 25,887 ops/sec ±0.11% (25811 runs sampled)
-fast-json-stringify short string x 23,893,227 ops/sec ±0.03% (24574663 runs sampled)
-json-accelerator short string x 23,795,235 ops/sec ±0.03% (24084452 runs sampled)
-compile-json-stringify short string x 23,277,974 ops/sec ±0.04% (22621881 runs sampled)
-JSON.stringify short string x 17,931,192 ops/sec ±0.03% (15868126 runs sampled)
-AJV short string x 16,794,776 ops/sec ±0.03% (14948140 runs sampled)
-compile-json-stringify obj x 10,759,909 ops/sec ±0.04% (10342960 runs sampled)
-AJV obj x 8,020,994 ops/sec ±2.50% (7751282 runs sampled)
-JSON.stringify obj x 7,183,553 ops/sec ±0.09% (7003762 runs sampled)
-json-accelerator obj x 7,164,298 ops/sec ±5.91% (6769549 runs sampled)
-fast-json-stringify obj x 5,642,056 ops/sec ±0.14% (5534922 runs sampled)
-fast-json-stringify [native] obj x 5,580,243 ops/sec ±5.59% (5322880 runs sampled)
-json-accelerate date x 2,482,753 ops/sec ±3.17% (2413223 runs sampled)
-fast-json-stringify date x 2,450,987 ops/sec ±2.81% (2386442 runs sampled)
-JSON.stringify date x 1,671,128 ops/sec ±5.99% (1612569 runs sampled)
-compile-json-stringify date x 1,667,451 ops/sec ±0.10% (1658170 runs sampled)
-JSON.stringify user profile response x 724,269 ops/sec ±0.07% (721859 runs sampled)
-fast-json-stringify [native] user profile response x 355,683 ops/sec ±0.12% (352431 runs sampled)
-fast-json-stringify user profile response x 354,563 ops/sec ±0.11% (352466 runs sampled)
-JSON.stringify order response x 138,114 ops/sec ±0.42% (137243 runs sampled)
-fast-json-stringify order response x 55,713 ops/sec ±0.10% (55492 runs sampled)
-fast-json-stringify [native] order response x 55,113 ops/sec ±0.15% (54840 runs sampled)
-JSON.stringify paginated products response x 18,413 ops/sec ±0.06% (18395 runs sampled)
-fast-json-stringify paginated products response x 6,279 ops/sec ±0.58% (6245 runs sampled)
-fast-json-stringify [native] paginated products response x 6,217 ops/sec ±0.14% (6204 runs sampled)
+AJV creation and first stringify x 7,247,581 ops/sec ±1.50% (6966551 runs sampled)
+json-accelerator creation and first stringify x 861,656 ops/sec ±7.08% (814087 runs sampled)
+compile-json-stringify creation and first stringify x 278,683 ops/sec ±0.14% (277627 runs sampled)
+fast-json-stringify creation and first stringify x 75,037 ops/sec ±2.23% (71030 runs sampled)
+JSON.stringify array x 14,535 ops/sec ±2.26% (14214 runs sampled)
+fast-json-stringify [default] array x 13,637 ops/sec ±0.12% (13606 runs sampled)
+AJV array x 9,533 ops/sec ±0.34% (9437 runs sampled)
+compile-json-stringify array x 9,308 ops/sec ±3.14% (9028 runs sampled)
+fast-json-stringify [json-stringify] array x 9,010 ops/sec ±0.24% (8961 runs sampled)
+json-accelerator array x 8,561 ops/sec ±2.56% (8379 runs sampled)
+fast-json-stringify [json-stringify] large array x 675 ops/sec ±4.10% (659 runs sampled)
+JSON.stringify large array x 671 ops/sec ±4.16% (656 runs sampled)
+fast-json-stringify [default] large array x 626 ops/sec ±0.84% (623 runs sampled)
+AJV large array x 430 ops/sec ±4.35% (417 runs sampled)
+compile-json-stringify large array x 422 ops/sec ±1.57% (414 runs sampled)
+fast-json-stringify long string x 51,628 ops/sec ±2.44% (50353 runs sampled)
+JSON.stringify long string x 51,618 ops/sec ±0.07% (51506 runs sampled)
+compile-json-stringify long string x 51,499 ops/sec ±2.85% (50314 runs sampled)
+json-accelerator long string x 51,251 ops/sec ±0.10% (51055 runs sampled)
+AJV long string x 25,937 ops/sec ±0.12% (25858 runs sampled)
+json-accelerator short string x 23,930,458 ops/sec ±0.19% (24402357 runs sampled)
+fast-json-stringify short string x 23,915,621 ops/sec ±0.55% (24251069 runs sampled)
+compile-json-stringify short string x 22,985,299 ops/sec ±1.66% (21734826 runs sampled)
+JSON.stringify short string x 16,547,610 ops/sec ±0.77% (14678773 runs sampled)
+AJV short string x 16,331,959 ops/sec ±2.29% (14317984 runs sampled)
+compile-json-stringify obj x 10,229,356 ops/sec ±0.50% (9735434 runs sampled)
+AJV obj x 7,590,353 ops/sec ±5.89% (7034109 runs sampled)
+json-accelerator obj x 6,999,548 ops/sec ±4.06% (6655972 runs sampled)
+JSON.stringify obj x 6,945,499 ops/sec ±0.09% (6764221 runs sampled)
+fast-json-stringify [generated code] obj x 6,943,554 ops/sec ±5.01% (6424894 runs sampled)
+fast-json-stringify obj x 6,657,393 ops/sec ±3.64% (6373931 runs sampled)
+fast-json-stringify date x 10,489,741 ops/sec ±0.64% (9978488 runs sampled)
+json-accelerate date x 10,394,566 ops/sec ±0.28% (9926052 runs sampled)
+compile-json-stringify date x 1,672,621 ops/sec ±0.10% (1663369 runs sampled)
+JSON.stringify date x 1,648,476 ops/sec ±2.17% (1612751 runs sampled)
+JSON.stringify user profile response x 701,899 ops/sec ±2.40% (684234 runs sampled)
+fast-json-stringify user profile response x 669,158 ops/sec ±0.92% (660404 runs sampled)
+fast-json-stringify [generated code] user profile response x 389,877 ops/sec ±3.63% (377963 runs sampled)
+JSON.stringify order response x 133,934 ops/sec ±0.11% (133473 runs sampled)
+fast-json-stringify order response x 126,255 ops/sec ±0.91% (123731 runs sampled)
+fast-json-stringify [generated code] order response x 56,352 ops/sec ±0.15% (56147 runs sampled)
+JSON.stringify paginated products response x 17,935 ops/sec ±1.05% (17628 runs sampled)
+fast-json-stringify paginated products response x 17,143 ops/sec ±0.09% (17118 runs sampled)
+fast-json-stringify [generated code] paginated products response x 6,466 ops/sec ±2.44% (6327 runs sampled)
 ```
 
 #### Table of contents:
@@ -807,20 +814,17 @@ schema, so the projection is not used.
 Where the projection is used also depends on the runtime:
 
 - Node.js 25+ (V8 has the `JSON.stringify` fast path): every schema listed above;
-- Node.js 22 and 24: only the schemas where at least half of the values are
+- Node.js 24: only the schemas where at least half of the values are
   strings. Without the fast path the projection is still faster on strings,
   which the native `JSON.stringify` escapes faster than the generated code, and
-  slower on numbers and booleans;
-- older runtimes: never, the option is a no-op.
+  slower on numbers and booleans.
 
-On Node.js 25+ the projection serializes plain objects within 5-16% of a bare
-`JSON.stringify` (2-6% on the fixtures in `benchmark/`; the generated code
-is 25-45% behind it there). On a list of 50 eight-property objects it is
-1.6-1.7x faster than the generated code, whether the objects are plain,
-class instances, described through a `$ref` or carry undeclared properties.
-When each object carries three undeclared properties (a string, a `Date` and
-an object) it is also about 4x faster than `JSON.stringify` itself.
-(Node.js v26.13.0, fast-json-stringify 7.3.10, Apple Silicon.)
+On Node.js 26 the projection serializes the plain objects of `benchmark/`
+within 4-10% of a bare `JSON.stringify` and 1.3-1.9x faster than the generated
+code. On Node.js 24 it serializes the three API responses of `benchmark/`
+within 4-6% of `JSON.stringify` and 1.7-2.7x faster than the generated code.
+(Node.js v26.15.1 and v24.24.0, fast-json-stringify 8.0.1, Apple Silicon: the
+numbers are in [Benchmarks](#benchmarks).)
 
 The projected objects are created by each call and dropped when it returns, so
 a serializer keeps no data of the last input in memory.
@@ -828,20 +832,20 @@ a serializer keeps no data of the last input in memory.
 **Where it pays off**
 
 Schemas the projection does not cover keep the generated code, the output is
-the same, and on Node.js 22 and 24 only string-heavy schemas use the
-projection. On Node.js 25+ it pays off most when:
+the same, and on Node.js 24 only string-heavy schemas use the
+projection. It pays off most when:
 
 - the serialized objects are ORM entities or class instances, or carry columns
   that the schema does not declare (the usual case for a response schema).
   On such input a bare `JSON.stringify` loses its fast path and emits the
   undeclared columns; the projection stays on the fast path and strips them;
 - the response is a list of objects, or a large object: that is where the
-  default mechanism is furthest behind `JSON.stringify` (1.4-1.7x on the
-  `benchmark/fixtures/api-responses` schemas on Node.js 25+);
+  generated code is furthest behind `JSON.stringify` (1.4-1.7x on the
+  `benchmark/fixtures/api-responses` schemas on Node.js 26, 1.8-2.8x on
+  Node.js 24);
 - the objects have `Date` values in properties declared as
-  `format: date-time`. Since v7.3.9 the projection writes them 1.8-2.1x faster
-  than the generated code and 4-5x faster than `JSON.stringify`. Before
-  v7.3.9 the generated code was the faster one here.
+  `format: date-time`: on a list of 50 such objects the projection is 6.6x
+  faster than `JSON.stringify` on Node.js 26 and 5.3x on Node.js 24.
 
 Set `objectMechanism: 'default'` when a benchmark on your own payloads shows
 that the generated code is faster. The two mechanisms are interchangeable at
@@ -987,11 +991,11 @@ With `inlineValidators: true`, Ajv may still emit `require()` for runtime helper
 such as `maxLength`, `format`, and object `const`. Those calls are rewritten to
 top-level `import`s in the ESM output. The CommonJS output is left unchanged.
 
-The generated code also bakes in the length cutoffs used for
-[number and integer arrays](#largearrays). Those cutoffs are chosen for the
-Node.js version that ran `build()`; a module built on Node.js 20 and run on
-Node.js 22 or later keeps the Node.js 20 cutoffs, and vice versa. The output is
-the same either way, only the speed differs.
+The generated code also bakes in which [object mechanism](#objectmechanism)
+serializes each schema. That choice is made for the Node.js version that ran
+`build()`; a module built on Node.js 24 and run on Node.js 26 keeps the choices
+of Node.js 24, and vice versa. The output is the same either way, only the
+speed differs.
 
 <a name="acknowledgments"></a>
 ## Acknowledgments
