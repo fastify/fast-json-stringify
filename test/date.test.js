@@ -304,6 +304,97 @@ test('throw a RangeError for an invalid Date when format is date-time, date or t
   }
 })
 
+test('render date-time, date and time like toISOString() and the local getters in several time zones', (t) => {
+  // The expected strings come from toISOString() and the padded local getters,
+  // the same as the serializer used to build them with concatenation.
+  const pad = (value, length) => String(value).padStart(length, '0')
+  const expected = {
+    'date-time': (date) => date.toISOString(),
+    date: (date) => {
+      const year = date.getFullYear()
+      if (!(year >= 0 && year <= 9999)) {
+        return new Date(date.getTime() - (date.getTimezoneOffset() * 60000)).toISOString().slice(0, 10)
+      }
+      return pad(year, 4) + '-' + pad(date.getMonth() + 1, 2) + '-' + pad(date.getDate(), 2)
+    },
+    time: (date) => {
+      date.toISOString() // throws a RangeError for an invalid Date
+      return pad(date.getHours(), 2) + ':' + pad(date.getMinutes(), 2) + ':' + pad(date.getSeconds(), 2)
+    }
+  }
+  const outcome = (fn) => {
+    try {
+      return fn()
+    } catch (err) {
+      return err.constructor.name
+    }
+  }
+  const utcDates = [
+    dateWithYear(0),
+    dateWithYear(0).getTime() - 1,
+    dateWithYear(1, 1, 3, 4, 5, 6, 7),
+    dateWithYear(99, 11, 31, 23, 59, 59, 99),
+    dateWithYear(100),
+    dateWithYear(999, 11, 31, 23, 59, 59, 999),
+    dateWithYear(1000),
+    Date.UTC(1900, 1, 28, 23, 59, 59, 999),
+    Date.UTC(1969, 11, 31, 23, 59, 59, 999),
+    0,
+    Date.UTC(2000, 1, 29, 12, 30, 45, 100),
+    Date.UTC(2024, 11, 31, 23, 59, 59, 999),
+    Date.UTC(2025, 0, 1),
+    dateWithYear(9999, 11, 31, 23, 59, 59, 999),
+    dateWithYear(10000),
+    8640000000000000,
+    -8640000000000000,
+    NaN
+  ]
+  // Spread over the years -1 to 10000, with every millisecond digit
+  for (let i = 0; i < 300; i++) {
+    utcDates.push(-62198755200000 + i * 1053597418369)
+  }
+  const zones = ['UTC', 'Australia/Lord_Howe', 'Asia/Tashkent', 'America/St_Johns']
+  const schemas = []
+  for (const format of ['date-time', 'date', 'time']) {
+    const schema = { type: 'string', format }
+    schemas.push([format, (s) => s, schema])
+    schemas.push([format, (s) => '{"v":' + s + '}', { type: 'object', properties: { v: schema }, required: ['v'] }])
+    schemas.push([format, (s) => '[' + s + ']', { type: 'array', items: schema }])
+  }
+  const inputs = utcDates.length + 4 + 2
+  t.plan(zones.length * 2 * schemas.length * inputs)
+
+  try {
+    for (const zone of zones) {
+      process.env.TZ = zone
+      const dates = []
+      for (const time of utcDates) {
+        dates.push(new Date(time))
+      }
+      // The first and the last millisecond of a local day and year
+      dates.push(new Date(2024, 0, 1), new Date(2023, 11, 31, 23, 59, 59, 999), new Date(1900, 0, 1), new Date(1923, 5, 15, 23, 59, 59, 999))
+      for (const objectMechanism of ['native', 'default']) {
+        for (const [format, wrap, schema] of schemas) {
+          const stringify = build(schema, { objectMechanism })
+          const value = (input) => schema.type === 'object' ? { v: input } : schema.type === 'array' ? [input] : input
+          for (const date of dates) {
+            t.assert.equal(
+              outcome(() => stringify(value(date))),
+              outcome(() => wrap(JSON.stringify(expected[format](date)))),
+              `${zone} ${objectMechanism} ${JSON.stringify(schema)} ${date.getTime()}`
+            )
+          }
+          for (const string of ['2023-01-21T01:03:25.800Z', 'a "quoted" \\ string']) {
+            t.assert.equal(stringify(value(string)), wrap(JSON.stringify(string)))
+          }
+        }
+      }
+    }
+  } finally {
+    process.env.TZ = 'UTC'
+  }
+})
+
 test('render a Date in a string without format as toISOString() for all years', (t) => {
   const dates = [
     new Date(1674263005800),
