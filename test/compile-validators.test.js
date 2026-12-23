@@ -178,3 +178,12 @@ test('a type-only branch needs no lazy validator lookup, constrained branches st
   t.assert.equal(lookup.mock.callCount(), 1)
   t.assert.throws(() => stringify('x'), TypeError)
 })
+
+test('a null type with nullable: false is still rejected by Ajv, not accepted by its type test', t => {
+  t.plan(3)
+
+  const contradiction = /type: null contradicts nullable: false/
+  t.assert.throws(() => fjs({ anyOf: [{ type: 'null', nullable: false }] })(null), contradiction)
+  t.assert.throws(() => fjs({ oneOf: [{ type: ['number', 'null'], nullable: false }, { type: 'string' }] })(null), contradiction)
+  t.assert.equal(fjs({ anyOf: [{ type: 'string', nullable: false }] })('ok'), '"ok"')
+})
