@@ -1177,7 +1177,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
   for (const key of requiredProperties) {
     if (!propertiesKeysSet.has(key)) {
       const sanitizedKey = JSON.stringify(key)
-      code += `if (${readProperty(objVar, key)} === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
+      code += `if (${readProperty(objVar, key, sanitizedKey)} === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
     }
   }
 
@@ -1208,12 +1208,12 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
       code += isPlainStringSchema(resolvedLocation.schema)
         ? `
-      const ${value} = ${readProperty(objVar, key)}
+      const ${value} = ${readProperty(objVar, key, sanitizedKey)}
       if (${value} !== undefined) {
         ${buildStringValue(resolvedLocation.schema, value, (text) => JSON.stringify(keyPrefix + text))}
       }`
         : `
-      const ${value} = ${readProperty(objVar, key)}
+      const ${value} = ${readProperty(objVar, key, sanitizedKey)}
       if (${value} !== undefined) {
         ${buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolvedLocation, value), value)}
       }`
@@ -1271,12 +1271,12 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
       code += isPlainStringSchema(propertyLocation.schema)
         ? `
-          const ${value} = ${readProperty(objVar, key)}
+          const ${value} = ${readProperty(objVar, key, sanitizedKey)}
           if (${value} !== undefined) {
             ${buildStringValue(propertyLocation.schema, value, (text) => prefixExpr(keyColon + text))}
           }`
         : `
-          const ${value} = ${readProperty(objVar, key)}
+          const ${value} = ${readProperty(objVar, key, sanitizedKey)}
           if (${value} !== undefined) {
             ${addProperty()}
           }`
