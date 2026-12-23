@@ -257,3 +257,12 @@ test('optional numbers preserve commas, defaults and nullable values', t => {
   t.assert.equal(stringify({ n: '1.25', i: 2.7, other: null }), '{"n":1.25,"i":2,"other":null}')
   t.assert.equal(stringify({ n: 1, other: 2 }), '{"n":1,"i":0,"other":2}')
 })
+
+test('the error for a string that cannot be converted names the property', t => {
+  const properties = { 'a/b': { type: 'string' }, c: { type: 'string', nullable: true } }
+  for (const required of [[], ['a/b', 'c']]) {
+    const stringify = build({ type: 'object', properties, required }, { objectMechanism: 'default' })
+    t.assert.throws(() => stringify({ 'a/b': { toString: 1 }, c: '' }), /value_a_b_\d+\.toString is not a function/)
+    t.assert.throws(() => stringify({ 'a/b': '', c: { toString: 1 } }), /value_c_\d+\.toString is not a function/)
+  }
+})
