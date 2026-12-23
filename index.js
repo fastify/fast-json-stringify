@@ -1294,6 +1294,14 @@ function numericPropertyExpression (schema, input) {
   return schema.type === 'number' ? `asNumber(${input})` : `asInteger(${input})`
 }
 
+// The engine writes this name in the TypeError for a value that cannot be
+// converted (`{ toString: 1 }`): it has to say which property failed. A plain
+// number is converted inside the serializer, so its name is never reported.
+function propertyVariableName (context, key, schema) {
+  if (numericPropertyExpression(schema, '') !== null) return `v${context.uid++}`
+  return `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
+}
+
 function buildInnerObject (context, location, objVar, isReturnForm) {
   const schema = location.schema
 
@@ -1345,7 +1353,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
       const key = propertiesKeys[i]
       const prop = schema.properties[key]
       const sanitizedKey = JSON.stringify(key)
-      const value = `v${context.uid++}`
+      const value = propertyVariableName(context, key, prop)
       const isRequired = i < requiredCount
       const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
       let defaultValue
@@ -1402,7 +1410,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
     for (const key of propertiesKeys) {
       const prop = schema.properties[key]
       const sanitizedKey = JSON.stringify(key)
-      const value = `v${context.uid++}`
+      const value = propertyVariableName(context, key, prop)
       const keyColon = sanitizedKey + ':'
       const commaFlag = `addComma_${localUid}`
       const numeric = numericPropertyExpression(prop, value)
