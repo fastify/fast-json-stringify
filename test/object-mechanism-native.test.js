@@ -1172,3 +1172,41 @@ test('native mechanism: a toJSON added to Array.prototype is never called, at bu
   t.assert.throws(() => stringify({ tags: [] }), /"id" is required!/)
   t.assert.throws(() => stringify({ id: 1, kind: 5 }), /The value of '#\/properties\/kind' does not match schema definition\./)
 })
+
+test('native mechanism: a toJSON inherited by a primitive is called as in the default mechanism', (t) => {
+  // The default mechanism calls toJSON on any truthy value, a string or a
+  // number included, when a prototype makes it reachable.
+  const object = { type: 'object', properties: { 0: { type: 'string' }, name: { type: 'string', default: 'd' } } }
+  const schemas = [
+    object,
+    { type: 'array', items: object },
+    { type: 'object', properties: { nested: object, label: { type: 'string' } } }
+  ]
+  const primitives = ['text', 7, true, 10n, function named () {}, '', 0, false]
+  const prototypes = [Object.prototype, String.prototype]
+  const tiers = [true, 'string-heavy']
+
+  t.plan(schemas.length * tiers.length * prototypes.length * primitives.length + 1)
+  for (const schema of schemas) {
+    const byDefault = build(schema)
+    for (const forceProjection of tiers) {
+      const native = build(schema, { objectMechanism: 'native', forceProjection })
+      for (const prototype of prototypes) {
+        for (const primitive of primitives) {
+          const input = schema.type === 'array' ? [primitive, { name: 'n' }] : schema === object ? primitive : { nested: primitive, label: 'l' }
+          let expected, actual
+          Object.defineProperty(prototype, 'toJSON', { value: function () { return { name: 'from the hook' } }, configurable: true, writable: true })
+          try {
+            expected = run(byDefault, input)
+            actual = run(native, input)
+          } finally {
+            delete prototype.toJSON
+          }
+          t.assert.deepStrictEqual(actual, expected, `${JSON.stringify(schema)} with ${typeof primitive}`)
+        }
+      }
+    }
+  }
+  // without a hook a primitive is read as it is, by both mechanisms
+  t.assert.deepStrictEqual(run(build(object, { objectMechanism: 'native' }), 'text'), run(build(object), 'text'))
+})
