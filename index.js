@@ -629,8 +629,10 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   }
 
   // A bare type test already performs the entire check. Keep the validator
-  // references for debug, standalone and explicitly precompiled builds.
-  if (typeOnly && !context.options.mode && !context.options.compileValidators) return `(${typeTest})`
+  // references for debug, standalone and explicitly precompiled builds, and
+  // for a null type with `nullable: false`: Ajv rejects that contradiction.
+  const contradictory = schema.nullable === false && types.has('null')
+  if (typeOnly && !contradictory && !context.options.mode && !context.options.compileValidators) return `(${typeTest})`
 
   const schemaRef = getValidatorSchemaRef(context, location)
   context.validatorSchemaRefs.add(schemaRef)
