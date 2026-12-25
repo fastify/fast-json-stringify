@@ -173,6 +173,7 @@ function schemaDepthError (maxDepth, name) {
 const HAS_REF = 1
 const HAS_ID = 2
 const NEEDS_REF_WALK = 4
+const HAS_NESTED_ID = 8
 
 function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
   if (typeof schema !== 'object' || schema === null) return 0
@@ -208,6 +209,9 @@ function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
       flags |= HAS_ID
       if (typeof value.$id === 'string' && value.$id.charAt(0) !== '#') {
         reservedSchemaIds.add(value.$id)
+        if (depth > 0) {
+          flags |= HAS_NESTED_ID
+        }
       }
     }
 
@@ -541,16 +545,56 @@ const AJV_TYPE_TESTS = {
 
 const TYPE_ONLY_KEYWORDS = new Set(['type', 'nullable'])
 
-// The types an anyOf/oneOf branch accepts, or null when they cannot be told
-// from the branch itself. Only with the default Ajv options.
-function getBranchTypes (context, schema) {
-  if (context.options.ajv !== undefined || schema.type === undefined || schema.$ref !== undefined) {
-    return null
-  }
+const JSON_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'null', 'array', 'object'])
 
-  const types = new Set([].concat(schema.type))
-  if (schema.nullable === true) types.add('null')
-  return types
+// A $ref that Ajv can read differently: it decodes `~` escapes, and the schema
+// of a propertyNames is not converted for it (see convertSchemaToAjvFormat).
+const AJV_SPECIFIC_REF = /~|\/propertyNames/
+
+// Follows the $refs of an anyOf/oneOf branch to the schema that has a `type`.
+// `onlyRefs` is true when no schema on the way has a keyword next to its $ref.
+// Returns null when there is none, or when Ajv can resolve a $ref to another
+// schema. A missing or circular $ref is not reported here: the branches before
+// this one are not built yet, and their errors come first.
+function getTypedSchema (context, schema, schemaId) {
+  const seen = new Set()
+  let onlyRefs = true
+  while (schema !== null && schema.type === undefined && typeof schema.$ref === 'string') {
+    const ref = schema.$ref
+    if (context.hasNestedId || AJV_SPECIFIC_REF.test(ref) || seen.has(schema)) return null
+    seen.add(schema)
+    if (Object.keys(schema).length !== 1) onlyRefs = false
+
+    const hashIndex = ref.indexOf('#')
+    schemaId = (hashIndex === -1 ? ref : ref.slice(0, hashIndex)) || schemaId
+    schema = getRefResolver(context).getSchema(schemaId, hashIndex === -1 ? '#' : ref.slice(hashIndex))
+  }
+  return schema === null || schema.type === undefined ? null : { schema, onlyRefs }
+}
+
+// The types an anyOf/oneOf branch accepts, or null when they cannot be told.
+// Only with the default Ajv options. A $ref branch accepts the types of its
+// target: keywords next to the $ref can only narrow them. `typeOnly` is true when
+// the type test is the whole validation.
+function getBranchTypes (context, schema, schemaId) {
+  if (context.options.ajv !== undefined) return null
+
+  const target = getTypedSchema(context, schema, schemaId)
+  if (target === null) return null
+
+  const typedSchema = target.schema
+  const types = new Set([].concat(typedSchema.type))
+  if (types.size === 0) return null
+  // The target of a $ref can be outside of what isValidSchema() checks
+  for (const type of types) {
+    if (!JSON_TYPES.has(type)) return null
+  }
+  if (typedSchema.nullable === true) types.add('null')
+  const typeOnly = target.onlyRefs && isTypeOnlySchema(typedSchema)
+  // A redundant guard slows successful matches. Only follow references
+  // when the type check can replace the entire validator call.
+  if (schema.$ref !== undefined && !typeOnly) return null
+  return { types, typeOnly }
 }
 
 // True when the schema of an anyOf/oneOf branch accepts strings but not objects.
@@ -571,12 +615,13 @@ function mayBeObjectBranch (schema) {
 // True when every branch accepts the same types: a type test cannot exclude a
 // branch then, it would only be paid on top of the validator call.
 function haveSameBranchTypes (branchesTypes) {
-  const first = branchesTypes[0]
-  if (first === null) return false
+  if (branchesTypes[0] === null) return false
+  const first = branchesTypes[0].types
 
   for (let i = 1; i < branchesTypes.length; i++) {
-    const types = branchesTypes[i]
-    if (types === null || types.size !== first.size) return false
+    if (branchesTypes[i] === null) return false
+    const types = branchesTypes[i].types
+    if (types.size !== first.size) return false
     for (const type of types) {
       if (!first.has(type)) return false
     }
@@ -584,9 +629,9 @@ function haveSameBranchTypes (branchesTypes) {
   return true
 }
 
-// True when the branch has no keyword other than `type` and `nullable`: the
+// True when the schema has no keyword other than `type` and `nullable`: the
 // type test is then the whole validation.
-function isTypeOnlyBranch (schema) {
+function isTypeOnlySchema (schema) {
   const keywords = Object.keys(schema)
   for (let i = 0; i < keywords.length; i++) {
     if (!TYPE_ONLY_KEYWORDS.has(keywords[i])) return false
@@ -596,16 +641,16 @@ function isTypeOnlyBranch (schema) {
 
 // Tests the type of an anyOf/oneOf branch, and the format of a string where
 // that is cheap, before calling its validator: a failed validation allocates an
-// error. A branch with only `type` needs no validator call.
+// error. A branch with only `type` needs no validator call, and neither
+// does a $ref to one.
 function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
-  const schema = location.schema
-  const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
-  const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
-  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
+  const formatPrecheck = branchTypes !== null && branchTypes.types.has('string') && location.schema.format === 'date-time'
+  if (branchTypes === null || (sameTypes && !branchTypes.typeOnly && !formatPrecheck)) {
     return buildBranchValidation(context, location, input)
   }
 
-  const types = new Set(branchTypes)
+  const typeOnly = branchTypes.typeOnly
+  const types = new Set(branchTypes.types)
   // fjs_type: an object with toJSON passes for a string. The validator reads
   // toJSON itself, so before a validator call the test only lets objects in.
   if (types.has('string') && !types.has('object')) types.add(typeOnly ? 'toJSON' : 'object')
@@ -722,6 +767,7 @@ function build (schema, options) {
     largeArraySize: 2e4,
     hasPatternKeys: false,
     hasObjectToJSONTest: false,
+    hasNestedId: (schemaFlags & HAS_NESTED_ID) !== 0,
     largeArrayMechanism: 'default',
     objectMechanism: 'native',
     uid: 0
@@ -739,6 +785,9 @@ function build (schema, options) {
       if (!refResolver.hasSchema(schemaId)) {
         if ((flags & HAS_REF) !== 0) {
           hasRef = true
+        }
+        if ((flags & HAS_NESTED_ID) !== 0) {
+          context.hasNestedId = true
         }
         assertSchemaDepth(optionSchema, maxDepth, key)
         isValidSchema(optionSchema, key)
@@ -2480,7 +2529,11 @@ function buildOneOf (context, location, input) {
 
   const branchesTypes = new Array(oneOfs.length)
   for (let index = 0; index < oneOfs.length; index++) {
-    branchesTypes[index] = getBranchTypes(context, oneOfs[index])
+    // Leave multi-way reference dispatch unchanged. A type guard cannot
+    // distinguish two referenced objects even if a third branch is scalar.
+    branchesTypes[index] = oneOfs.length > 2 && oneOfs[index].$ref
+      ? null
+      : getBranchTypes(context, oneOfs[index], location.schemaId)
   }
   const sameTypes = haveSameBranchTypes(branchesTypes)
   const branches = new Array(oneOfs.length)
