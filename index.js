@@ -332,7 +332,16 @@ function resolveRef (context, location) {
       ))
     }
 
-    location = new Location(schema, schemaId, jsonPointer)
+    if (
+      typeof schema === 'object' &&
+      schema !== null &&
+      typeof schema.$id === 'string' &&
+      schema.$id.charAt(0) !== '#'
+    ) {
+      location = new Location(schema, schema.$id, '#')
+    } else {
+      location = new Location(schema, schemaId, jsonPointer)
+    }
   }
 
   if (siblingLocations.length === 0) {
