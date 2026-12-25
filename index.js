@@ -156,6 +156,17 @@ function loadBuildProjection () {
   return buildProjection || (buildProjection = require('./lib/projection').buildProjection)
 }
 
+// The string-heavy tier cannot project a flat object of numbers and
+// booleans. Rule it out before loading the projection compiler.
+function hasOnlyNumericOrBooleanProperties (schema) {
+  if (schema.type !== 'object' || !schema.properties || schema.$ref) return false
+  for (const key of Object.keys(schema.properties)) {
+    const prop = schema.properties[key]
+    if (prop.$ref || (prop.type !== 'number' && prop.type !== 'integer' && prop.type !== 'boolean')) return false
+  }
+  return true
+}
+
 function getMaxDepth (options) {
   const maxDepth = options.maxDepth === undefined ? DEFAULT_MAX_DEPTH : options.maxDepth
   if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > DEFAULT_MAX_DEPTH) {
@@ -610,9 +621,6 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   // toJSON itself, so before a validator call the test only lets objects in.
   if (types.has('string') && !types.has('object')) types.add(typeOnly ? 'toJSON' : 'object')
 
-  const schemaRef = getValidatorSchemaRef(context, location)
-  context.validatorSchemaRefs.add(schemaRef)
-  const name = getValidatorName(context, schemaRef)
   let typeTest = ''
   for (const type of types) {
     if (typeTest !== '') typeTest += ' || '
@@ -620,6 +628,15 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
     if (type === 'string' && formatPrecheck) typeTest += ` && ${input}.length >= 20`
   }
 
+  // A bare type test already performs the entire check. Keep the validator
+  // references for debug, standalone and explicitly precompiled builds, and
+  // for a null type with `nullable: false`: Ajv rejects that contradiction.
+  const contradictory = schema.nullable === false && types.has('null')
+  if (typeOnly && !contradictory && !context.options.mode && !context.options.compileValidators) return `(${typeTest})`
+
+  const schemaRef = getValidatorSchemaRef(context, location)
+  context.validatorSchemaRefs.add(schemaRef)
+  const name = getValidatorName(context, schemaRef)
   return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
 }
 
@@ -818,7 +835,8 @@ function build (schema, options) {
   // applies the schema, so the two cannot give the same output: with that
   // mechanism arrays are not projectable (projectArrays), and a schema that
   // contains one is left to the string codegen below.
-  if (context.objectMechanism === 'native' && projectionTier !== 0) {
+  if (context.objectMechanism === 'native' && projectionTier !== 0 &&
+      (projectionTier !== 1 || !hasOnlyNumericOrBooleanProperties(schema))) {
     projection = loadBuildProjection()(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
@@ -1255,6 +1273,10 @@ function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
     const literal = keyColon + JSON.parse(expression)
     return `json += ${commaFlag} ? ${JSON.stringify(',' + literal)} : ((${commaFlag} = true), ${JSON.stringify('{' + literal)})`
   }
+  return appendOptionalExpression(commaFlag, commaPrefix, openPrefix, expression)
+}
+
+function appendOptionalExpression (commaFlag, commaPrefix, openPrefix, expression) {
   return `if (${commaFlag}) {
               json = json + ${commaPrefix} + ${expression}
             } else {
@@ -1263,42 +1285,59 @@ function buildOptionalPropertyAppend (commaFlag, keyColon, value, input) {
             }`
 }
 
+// Plain numbers and integers need no location or branch dispatch. Keep the
+// same conversion functions as buildSingleTypeSerializer, including rounding.
+function numericPropertyExpression (schema, input) {
+  if ((schema.type !== 'number' && schema.type !== 'integer') || schema.$ref || schema.nullable === true ||
+      schema.const !== undefined || schema.anyOf !== undefined || schema.oneOf !== undefined ||
+      schema.allOf !== undefined || schema.if !== undefined) return null
+  return schema.type === 'number' ? `asNumber(${input})` : `asInteger(${input})`
+}
+
+// The engine writes this name in the TypeError for a value that cannot be
+// converted (`{ toString: 1 }`): it has to say which property failed. A plain
+// number is converted inside the serializer, so its name is never reported.
+function propertyVariableName (context, key, schema) {
+  if (numericPropertyExpression(schema, '') !== null) return `v${context.uid++}`
+  return `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
+}
+
 function buildInnerObject (context, location, objVar, isReturnForm) {
   const schema = location.schema
 
   const propertiesLocation = location.getPropertyLocation('properties')
   const requiredProperties = schema.required || []
-  // Asked twice per comparison of the sort below and again for every
-  // property: `required` is scanned once per property and the answer kept.
-  const requiredByKey = new Map()
-  const isRequiredProperty = (key) => {
-    let required = requiredByKey.get(key)
-    if (required === undefined) {
-      required = requiredProperties.includes(key)
-      requiredByKey.set(key, required)
-    }
-    return required
-  }
-
-  // Should serialize required properties first. A property whose schema is
-  // `false` is never written.
+  // A property whose schema is `false` is never written.
   const propertiesKeys = Object.keys(schema.properties || {}).filter(
-    (key) => !isFalseSchema(context, propertiesLocation.getPropertyLocation(key))
-  ).sort(
-    (key1, key2) => {
-      const required1 = isRequiredProperty(key1)
-      const required2 = isRequiredProperty(key2)
-      return required1 === required2 ? 0 : required1 ? -1 : 1
+    (key) => {
+      const prop = schema.properties[key]
+      if (!prop?.$ref) return prop !== false
+      return !isFalseSchema(context, location.getPropertyLocation('properties').getPropertyLocation(key))
     }
   )
-  const propertiesKeysSet = new Set(propertiesKeys)
-
+  let requiredCount = 0
   let code = ''
 
-  for (const key of requiredProperties) {
-    if (!propertiesKeysSet.has(key)) {
-      const sanitizedKey = JSON.stringify(key)
-      code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
+  if (requiredProperties.length > 0) {
+    // Compact required keys in place, preserving declaration order in both
+    // groups. Keep the set intact instead of deleting a key on every match.
+    const required = new Set(requiredProperties)
+    const optional = []
+    for (const key of propertiesKeys) {
+      if (required.has(key)) propertiesKeys[requiredCount++] = key
+      else optional.push(key)
+    }
+    for (let i = 0; i < optional.length; i++) {
+      propertiesKeys[requiredCount + i] = optional[i]
+    }
+
+    if (requiredCount !== required.size) {
+      const declared = new Set(propertiesKeys)
+      for (const key of required) {
+        if (declared.has(key)) continue
+        const sanitizedKey = JSON.stringify(key)
+        code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
+      }
     }
   }
 
@@ -1306,37 +1345,37 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
   let addComma = ''
   let emptyObjectGuard = null
 
-  // propertiesKeys is sorted required-first; the guard checks [0] is required because
-  // otherwise additionalProperties/patternProperties would emit a stray `{ ,"k":v }`.
-  if (propertiesKeys.length > 0 && isRequiredProperty(propertiesKeys[0])) {
+  if (requiredCount > 0) {
     // The first property is required, so it always emits (or throws): fold the
     // object-open brace into its key prefix. Subsequent properties fold the
     // comma into their key prefix the same way, cutting one append per property.
     for (let i = 0; i < propertiesKeys.length; i++) {
       const key = propertiesKeys[i]
-      const propertyLocation = propertiesLocation.getPropertyLocation(key)
+      const prop = schema.properties[key]
+      const sanitizedKey = JSON.stringify(key)
+      const value = propertyVariableName(context, key, prop)
+      const isRequired = i < requiredCount
+      const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
+      let defaultValue
+      let append
 
-      let resolvedLocation = propertyLocation
-      if (propertyLocation.schema.$ref) {
-        resolvedLocation = resolveRef(context, propertyLocation)
+      const numeric = numericPropertyExpression(prop, value)
+      if (numeric !== null) {
+        defaultValue = prop.default
+        append = `json = json + ${JSON.stringify(keyPrefix)} + ${numeric}`
+      } else {
+        const propertyLocation = propertiesLocation.getPropertyLocation(key, prop)
+        const resolved = prop.$ref ? resolveRef(context, propertyLocation) : propertyLocation
+        defaultValue = resolved.schema.default
+        append = isPlainStringSchema(resolved.schema)
+          ? buildStringValue(resolved.schema, value, (text) => JSON.stringify(keyPrefix + text))
+          : buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolved, value), value)
       }
 
-      const sanitizedKey = JSON.stringify(key)
-      const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
-      const defaultValue = resolvedLocation.schema.default
-      const isRequired = isRequiredProperty(key)
-      const keyPrefix = (i === 0 ? '{' : ',') + sanitizedKey + ':'
-
-      code += isPlainStringSchema(resolvedLocation.schema)
-        ? `
+      code += `
       const ${value} = ${objVar}[${sanitizedKey}]
       if (${value} !== undefined) {
-        ${buildStringValue(resolvedLocation.schema, value, (text) => JSON.stringify(keyPrefix + text))}
-      }`
-        : `
-      const ${value} = ${objVar}[${sanitizedKey}]
-      if (${value} !== undefined) {
-        ${buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolvedLocation, value), value)}
+        ${append}
       }`
 
       if (defaultValue !== undefined) {
@@ -1369,37 +1408,40 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
     }
 
     for (const key of propertiesKeys) {
-      let propertyLocation = propertiesLocation.getPropertyLocation(key)
-      if (propertyLocation.schema.$ref) {
-        propertyLocation = resolveRef(context, propertyLocation)
-      }
-
+      const prop = schema.properties[key]
       const sanitizedKey = JSON.stringify(key)
-      const value = `value_${key.replace(/[^a-zA-Z0-9]/g, '_')}_${context.uid++}`
-      const defaultValue = propertyLocation.schema.default
-      const isRequired = isRequiredProperty(key) // Should be false here but good to keep
+      const value = propertyVariableName(context, key, prop)
       const keyColon = sanitizedKey + ':'
-      const prefixExpr = (text) => needsRuntimeComma
-        ? `(addComma_${localUid} ? ${JSON.stringify(',' + text)} : ((addComma_${localUid} = true), ${JSON.stringify('{' + text)}))`
-        : JSON.stringify('{' + text)
-      // buildNonNullValue() may rewrite the schema: only run it when needed.
-      const addProperty = () => {
-        const propertyValue = buildNonNullValue(context, propertyLocation, value)
-        return needsRuntimeComma
-          ? buildOptionalPropertyAppend(`addComma_${localUid}`, keyColon, propertyValue, value)
-          : buildPropertyAppend(JSON.stringify('{' + keyColon), propertyValue, value)
+      const commaFlag = `addComma_${localUid}`
+      const numeric = numericPropertyExpression(prop, value)
+      let defaultValue
+      let append
+      if (numeric !== null) {
+        defaultValue = prop.default
+        const open = JSON.stringify('{' + keyColon)
+        append = needsRuntimeComma
+          ? appendOptionalExpression(commaFlag, JSON.stringify(',' + keyColon), open, numeric)
+          : `json = json + ${open} + ${numeric}`
+      } else {
+        const propertyLocation = propertiesLocation.getPropertyLocation(key, prop)
+        const resolved = prop.$ref ? resolveRef(context, propertyLocation) : propertyLocation
+        defaultValue = resolved.schema.default
+        if (isPlainStringSchema(resolved.schema)) {
+          append = buildStringValue(resolved.schema, value, text => needsRuntimeComma
+            ? `(${commaFlag} ? ${JSON.stringify(',' + keyColon + text)} : ((${commaFlag} = true), ${JSON.stringify('{' + keyColon + text)}))`
+            : JSON.stringify('{' + keyColon + text))
+        } else {
+          const propertyValue = buildNonNullValue(context, resolved, value)
+          append = needsRuntimeComma
+            ? buildOptionalPropertyAppend(commaFlag, keyColon, propertyValue, value)
+            : buildPropertyAppend(JSON.stringify('{' + keyColon), propertyValue, value)
+        }
       }
 
-      code += isPlainStringSchema(propertyLocation.schema)
-        ? `
+      code += `
           const ${value} = ${objVar}[${sanitizedKey}]
           if (${value} !== undefined) {
-            ${buildStringValue(propertyLocation.schema, value, (text) => prefixExpr(keyColon + text))}
-          }`
-        : `
-          const ${value} = ${objVar}[${sanitizedKey}]
-          if (${value} !== undefined) {
-            ${addProperty()}
+            ${append}
           }`
 
       if (defaultValue !== undefined) {
@@ -1418,12 +1460,6 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
           }
           `
         }
-      } else if (isRequired) {
-        // Should not happen if requiredProperties.length === 0 but safety
-        code += ` else {
-            throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')
-          }
-          `
       } else if (!needsRuntimeComma) {
         // Single optional property: `{` is folded into its key, so emit `{`
         // when the property is absent.
@@ -1959,6 +1995,14 @@ const OBJECT_TO_JSON_TEST = `
 
 function buildMultiTypeSerializer (context, location, input) {
   const schema = location.schema
+  // A number/null union still rejects non-numbers, unlike nullable: true.
+  const pair = schema.type
+  if (pair.length === 2 && ((pair[0] === 'number' && pair[1] === 'null') ||
+      (pair[0] === 'null' && pair[1] === 'number'))) {
+    return `if (${input} == null) json += JSON_STR_NULL
+      else if (typeof ${input} === 'number') json += asNumber(${input})
+      else throw new TypeError(${JSON.stringify(`The value of '${getSafeSchemaRef(context, location)}' does not match schema definition.`)})`
+  }
   const types = [...schema.type].sort(t1 => t1 === 'null' ? -1 : 1)
 
   // An object whose toJSON() returns an object is left to the object type.

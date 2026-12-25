@@ -126,35 +126,18 @@ test('code generation reference fallbacks', t => {
   t.assert.equal(stringifyWithoutRef({}), '{}')
 })
 
-test('required-property fallback tolerates unexpected property ordering', t => {
-  t.plan(2)
+test('required properties emit first even with undeclared required keys', t => {
+  const build = loadBuildWithLocation(OriginalLocation)
+  const stringify = build({
+    type: 'object',
+    properties: {
+      optional: { type: 'string' },
+      required: { type: 'string' }
+    },
+    required: ['other', 'required']
+  })
 
-  const originalSort = Array.prototype.sort
-  // Deliberately fault-inject unexpected ordering to exercise the defensive branch.
-  // eslint-disable-next-line no-extend-native
-  Array.prototype.sort = function (compareFn) {
-    const result = originalSort.call(this, compareFn)
-    if (this.length === 2 && this.includes('optional') && this.includes('required')) {
-      result.reverse()
-    }
-    return result
-  }
-
-  try {
-    const build = loadBuildWithLocation(OriginalLocation)
-    const stringify = build({
-      type: 'object',
-      properties: {
-        optional: { type: 'string' },
-        required: { type: 'string' }
-      },
-      required: ['required']
-    })
-
-    t.assert.equal(stringify({ optional: 'one', required: 'two' }), '{"optional":"one","required":"two"}')
-    t.assert.throws(() => stringify({ optional: 'one' }), /"required" is required/)
-  } finally {
-    // eslint-disable-next-line no-extend-native
-    Array.prototype.sort = originalSort
-  }
+  t.assert.equal(stringify({ optional: 'one', required: 'two', other: true }), '{"required":"two","optional":"one"}')
+  t.assert.throws(() => stringify({ optional: 'one', other: true }), /"required" is required/)
+  t.assert.throws(() => stringify({ required: 'two' }), /"other" is required/)
 })
