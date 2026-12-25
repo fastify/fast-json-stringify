@@ -594,15 +594,56 @@ function isTypeOnlyBranch (schema) {
   return true
 }
 
+const PRIMITIVE_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'null'])
+
+// The item type of a branch that is only `{ type: 'array', items: { type } }`
+// with one primitive type, or null for any other branch.
+function getPrimitiveItemsType (schema) {
+  if (schema.type !== 'array' || Object.keys(schema).length !== 2) return null
+  const items = schema.items
+  if (typeof items !== 'object' || Object.keys(items).length !== 1) return null
+  return PRIMITIVE_TYPES.has(items.type) ? items.type : null
+}
+
+// Adds a generated function that tests an array of `type` items, with the same
+// checks as the Ajv validator in the same order, and returns its name. One per
+// validator: shared by several branches, it would see more kinds of arrays.
+function addArrayTest (context, validatorName, type) {
+  const name = `${validatorName}_array`
+  let itemTest = AJV_TYPE_TESTS[type]('item')
+  // fjs_type: an object with toJSON passes for a string
+  if (type === 'string') itemTest += ` || ${AJV_TYPE_TESTS.toJSON('item')}`
+  context.arrayTests.set(name, `
+    function ${name} (array) {
+      if (!Array.isArray(array)) return false
+      const length = array.length
+      for (let i = 0; i < length; i++) {
+        const item = array[i]
+        if (!(${itemTest})) return false
+      }
+      return true
+    }`)
+  return name
+}
+
 // Tests the type of an anyOf/oneOf branch, and the format of a string where
 // that is cheap, before calling its validator: a failed validation allocates an
-// error. A branch with only `type` needs no validator call.
-function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
+// error. A branch with only `type`, or an array with only a
+// primitive item type, needs no validator call.
+function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes, inlineArrays) {
   const schema = location.schema
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
-  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
+  const itemsType = inlineArrays ? getPrimitiveItemsType(schema) : null
+  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck && itemsType === null)) {
     return buildBranchValidation(context, location, input)
+  }
+
+  const schemaRef = getValidatorSchemaRef(context, location)
+  context.validatorSchemaRefs.add(schemaRef)
+  const name = getValidatorName(context, schemaRef)
+  if (itemsType !== null) {
+    return `${buildValidator(name, schemaRef)} && ${addArrayTest(context, name, itemsType)}(${input})`
   }
 
   const types = new Set(branchTypes)
@@ -610,9 +651,6 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
   // toJSON itself, so before a validator call the test only lets objects in.
   if (types.has('string') && !types.has('object')) types.add(typeOnly ? 'toJSON' : 'object')
 
-  const schemaRef = getValidatorSchemaRef(context, location)
-  context.validatorSchemaRefs.add(schemaRef)
-  const name = getValidatorName(context, schemaRef)
   let typeTest = ''
   for (const type of types) {
     if (typeTest !== '') typeTest += ' || '
@@ -712,6 +750,7 @@ function build (schema, options) {
     validatorSchemasIds: new Set(),
     validatorSchemaRefs: new Set(),
     validatorFunctions: new Map(),
+    arrayTests: new Map(),
     mergedSchemasIds: new Map(),
     mergedRefsIds: new Map(),
     unmemoizedMerges: 0,
@@ -848,6 +887,7 @@ function build (schema, options) {
     const JSON_STR_EMPTY_STRING = JSON_STR_QUOTE + JSON_STR_QUOTE
     const JSON_STR_NULL = 'null'
     ${[...context.validatorFunctions.values()].map((name) => `let ${name}`).join('\n    ')}
+    ${[...context.arrayTests.values()].join('')}
     ${context.hasPatternKeys ? KEY_SERIALIZER : ''}
     ${context.hasObjectToJSONTest ? OBJECT_TO_JSON_TEST : ''}
   `
@@ -2485,6 +2525,11 @@ function buildOneOf (context, location, input) {
   const sameTypes = haveSameBranchTypes(branchesTypes)
   const branches = new Array(oneOfs.length)
   let lastObjectBranch = -1
+  // A late mismatch can cost a full scan before a general array branch
+  // accepts the input. Keep those unions and Bun on the Ajv path.
+  const inlineArrays = !process.versions.bun && branchesTypes.every((types, index) => {
+    return types !== null && (!types.has('array') || getPrimitiveItemsType(oneOfs[index]) !== null)
+  })
 
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
     const optionLocation = oneOfsLocation.getPropertyLocation(index)
@@ -2542,7 +2587,7 @@ function buildOneOf (context, location, input) {
 
     branches[index] = {
       stringBranch,
-      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes),
+      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes, inlineArrays),
       nestedResult
     }
   }
