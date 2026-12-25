@@ -1112,3 +1112,57 @@ test('anyOf/oneOf format prechecks select the same branch as the Ajv validators'
     }
   }
 })
+
+test('anyOf/oneOf required tests select the same branch as the Ajv validators', (t) => {
+  const branch = (required, properties) => ({ type: 'object', required, properties })
+  const a = branch(['a'], { a: { type: ['string', 'null'] } })
+  const b = branch(['b'], { b: { type: 'integer' } })
+  const ab = branch(['a', 'b'], { a: { type: 'string' }, b: { type: 'integer' } })
+  const any = { type: 'object', additionalProperties: true }
+  const escaped = 'a"\\\n\u2028'
+
+  const unions = [
+    [a, b],
+    [ab, b],
+    [ab, a, any],
+    [a, any],
+    [a, { type: 'null' }],
+    [a, { type: 'string' }],
+    [branch([escaped], { [escaped]: { type: 'string' } }), any],
+    [branch([], {}), a],
+    [branch(['toString'], {}), any],
+    [branch(['length'], {}), { type: 'array' }, { type: 'string' }],
+    [{ ...a, nullable: true }, b],
+    [{ ...a, type: ['object', 'array'] }, { type: 'array' }, any]
+  ]
+  const values = [
+    {}, { a: 'a' }, { a: '' }, { a: null }, { a: undefined }, { a: 1 },
+    { b: 1 }, { b: 0 }, { b: 'b' }, { a: 'a', b: 1 }, { a: 1, b: 1 }, { a: undefined, b: 1 }, { a: 'a', b: 'b' },
+    { [escaped]: 'escaped' }, { length: 1 },
+    Object.create({ a: 'inherited' }), Object.create(null), { get a () { return 'getter' } },
+    { a: 'a', toJSON: () => ({ b: 1 }) }, { b: 1, toJSON: () => ({ a: 'a' }) }, new Date(0),
+    Object.assign([1], { a: 'a' }), Object.assign(() => {}, { a: 'a' }), [], 'string', 1, true, null, undefined
+  ]
+
+  const run = (stringify, value) => {
+    try {
+      return stringify(value)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      return `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+  }
+
+  for (const keyword of ['anyOf', 'oneOf']) {
+    for (const union of unions) {
+      const schema = { type: 'array', items: { [keyword]: union } }
+      const tested = build(schema)
+      // Custom Ajv options turn the tests off: every branch calls its validator.
+      const validators = build(schema, { ajv: {} })
+
+      for (let i = 0; i < values.length; i++) {
+        t.assert.equal(run(tested, [values[i]]), run(validators, [values[i]]), `${JSON.stringify(schema)} with value ${i}`)
+      }
+    }
+  }
+})
