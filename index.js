@@ -97,6 +97,38 @@ const IGNORED_REF_SIBLING_KEYWORDS = new Set([
 
 let schemaIdCounter = 0
 
+// A content key for schemas and schema values. Unlike JSON.stringify(), it
+// keeps values that JSON cannot represent (undefined, functions, symbols and
+// BigInt) distinct from omitted or null values, and preserves object key order
+// because property order affects the serialized output.
+function schemaKey (value) {
+  const type = typeof value
+  if (type === 'string') return 's' + JSON.stringify(value)
+  if (type === 'number') return 'n' + (Object.is(value, -0) ? '-0' : String(value))
+  if (type === 'bigint') return 'i' + value.toString()
+  if (type === 'boolean') return value ? 't' : 'f'
+  if (value === null) return 'z'
+  if (type === 'undefined') return 'u'
+  if (type === 'function') return 'f' + JSON.stringify(Function.prototype.toString.call(value))
+  if (type === 'symbol') return 'y' + JSON.stringify(String(value))
+  if (Array.isArray(value)) {
+    let result = '['
+    for (let i = 0; i < value.length; i++) {
+      if (i !== 0) result += ','
+      result += schemaKey(value[i])
+    }
+    return result + ']'
+  }
+  let result = '{'
+  let first = true
+  for (const key of Object.keys(value)) {
+    if (!first) result += ','
+    first = false
+    result += JSON.stringify(key) + ':' + schemaKey(value[key])
+  }
+  return result + '}'
+}
+
 // Ajv is most of the load time and few schemas need it: loaded on first use.
 let Validator = null
 function loadValidator () {
@@ -350,7 +382,7 @@ function resolveRef (context, location) {
 
   // Keyed by content, not by identity: a merged schema is cloned on every
   // merge, so a recursive $ref would otherwise be merged again on each level.
-  const mergedSchemaKey = location.getSchemaRef() + JSON.stringify(siblingLocations.map((l) => l.schema))
+  const mergedSchemaKey = schemaKey([location.getSchemaRef(), ...siblingLocations.map((l) => l.schema)])
 
   let mergedSchemaId = context.mergedRefsIds.get(mergedSchemaKey)
   if (mergedSchemaId === undefined) {
@@ -2336,7 +2368,7 @@ function buildOneOf (context, location, input) {
           location.schemaId,
           location.jsonPointer
         )
-        const mergedSchemaKey = resolvedLocation.getSchemaRef() + JSON.stringify(siblingLocation.schema)
+        const mergedSchemaKey = schemaKey([resolvedLocation.getSchemaRef(), siblingLocation.schema])
         let mergedSchemaId = context.mergedRefsIds.get(mergedSchemaKey)
         if (mergedSchemaId === undefined) {
           mergedSchemaId = generateMergedSchemaId(context)
