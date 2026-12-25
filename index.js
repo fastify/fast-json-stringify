@@ -7,6 +7,7 @@ const { RefResolver } = require('json-schema-ref-resolver')
 const Serializer = require('./lib/serializer')
 const Location = require('./lib/location')
 const validate = require('./lib/schema-validator')
+const readProperty = require('./lib/read-property')
 
 const DEFAULT_MAX_DEPTH = 100
 const NAMED_FRAGMENT_REF = /^#[a-z_][-\w._]*$/i
@@ -1298,7 +1299,7 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
   for (const key of requiredProperties) {
     if (!propertiesKeysSet.has(key)) {
       const sanitizedKey = JSON.stringify(key)
-      code += `if (${objVar}[${sanitizedKey}] === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
+      code += `if (${readProperty(objVar, key, sanitizedKey)} === undefined) throw new Error('${sanitizedKey.replace(/'/g, '\\\'')} is required!')\n`
     }
   }
 
@@ -1329,12 +1330,12 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
       code += isPlainStringSchema(resolvedLocation.schema)
         ? `
-      const ${value} = ${objVar}[${sanitizedKey}]
+      const ${value} = ${readProperty(objVar, key, sanitizedKey)}
       if (${value} !== undefined) {
         ${buildStringValue(resolvedLocation.schema, value, (text) => JSON.stringify(keyPrefix + text))}
       }`
         : `
-      const ${value} = ${objVar}[${sanitizedKey}]
+      const ${value} = ${readProperty(objVar, key, sanitizedKey)}
       if (${value} !== undefined) {
         ${buildPropertyAppend(JSON.stringify(keyPrefix), buildNonNullValue(context, resolvedLocation, value), value)}
       }`
@@ -1392,12 +1393,12 @@ function buildInnerObject (context, location, objVar, isReturnForm) {
 
       code += isPlainStringSchema(propertyLocation.schema)
         ? `
-          const ${value} = ${objVar}[${sanitizedKey}]
+          const ${value} = ${readProperty(objVar, key, sanitizedKey)}
           if (${value} !== undefined) {
             ${buildStringValue(propertyLocation.schema, value, (text) => prefixExpr(keyColon + text))}
           }`
         : `
-          const ${value} = ${objVar}[${sanitizedKey}]
+          const ${value} = ${readProperty(objVar, key, sanitizedKey)}
           if (${value} !== undefined) {
             ${addProperty()}
           }`
