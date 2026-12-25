@@ -1,6 +1,6 @@
 {
   "name": "fast-json-stringify",
-  "version": "8.0.2",
+  "version": "8.0.3",
   "description": "Stringify your JSON at max speed",
   "main": "index.js",
   "type": "commonjs",
