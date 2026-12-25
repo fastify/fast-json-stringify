@@ -95,6 +95,9 @@ const IGNORED_REF_SIBLING_KEYWORDS = new Set([
   'writeOnly'
 ])
 
+// Limit the number of generated IDs reserved for repeated failed merges.
+const MAX_FAILED_MERGES = 1e6
+
 let schemaIdCounter = 0
 
 // A content key for schemas and schema values. Unlike JSON.stringify(), it
@@ -169,6 +172,7 @@ function schemaDepthError (maxDepth, name) {
 // What assertObjectDepth reports about the objects it walked
 const HAS_REF = 1
 const HAS_ID = 2
+const NEEDS_REF_WALK = 4
 
 function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
   if (typeof schema !== 'object' || schema === null) return 0
@@ -211,6 +215,9 @@ function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
       const child = value[key]
       if (key === '$ref' && typeof child === 'string') {
         flags |= HAS_REF
+        if (child !== '#' || depth === 0 || Object.getPrototypeOf(value) !== Object.prototype || Object.keys(value).length !== 1) {
+          flags |= NEEDS_REF_WALK
+        }
       }
       // Primitive values cannot contain cycles or contribute object depth.
       if (typeof child === 'object' && child !== null) {
@@ -388,7 +395,7 @@ function resolveRef (context, location) {
   if (mergedSchemaId === undefined) {
     mergedSchemaId = generateMergedSchemaId(context)
     // Until the merge is memoized below, resolving this $ref again takes
-    // another id: detectRecursiveSchemas must not skip a repeat of this call.
+    // another id: detectRecursiveSchemas must count a repeat of this call.
     context.unmemoizedMerges++
     try {
       mergeLocations(context, mergedSchemaId, [location, ...siblingLocations])
@@ -781,7 +788,14 @@ function build (schema, options) {
   // Without $ref, json-pointer paths are unique in a tree walk, so no cycle
   // can appear in recursivePaths. Skip the third full-schema traversal.
   if (hasRef) {
-    detectRecursiveSchemas(context, location)
+    // Bare references to the root close a cycle at the current depth.
+    // The schema walk already checked that depth, and all locations have
+    // the generated root ID, so code generation needs no path annotations.
+    if (schemaFlags === HAS_REF && !options.schema) {
+      getRefResolver(context)
+    } else {
+      detectRecursiveSchemas(context, location)
+    }
   }
 
   // objectMechanism: 'native' projects the input into shape-stable scratch
@@ -2099,154 +2113,282 @@ function buildSingleTypeSerializer (context, location, input) {
   }
 }
 
-// Finds the locations that are part of a cycle. A subtree walked without
-// consequences (no location of the path stack met, no failed merge) is
-// remembered with its height and skipped the next time, where that height
-// still fits under maxDepth. Nothing is skipped once two locations share a
-// location string.
+// Finds the locations that are part of a cycle, and throws if a path that does
+// not go twice through a location is deeper than maxDepth. Each location is
+// walked once. The number of such paths can grow factorially with the number of
+// locations, so they are only searched (see isTooDeep()) when the upper bound of
+// their depth, computed from the strongly connected components of the graph
+// (Tarjan's algorithm), does not fit under maxDepth.
 function detectRecursiveSchemas (context, location) {
-  // Per location string: its index in the arrays below
-  const visited = new Map()
-  const visitedLocations = []
-  const visitedOnPath = []
-  const visitedHeights = []
-  const pathStack = []
-  let pathStackHits = 0
-  let unambiguous = true
+  const maxDepth = context.maxDepth
+  // Per location string
+  const nodes = new Map()
+  // The locations whose component is not closed yet
+  const open = []
 
-  // The three below walk the schema(s) under `keyword`, when it holds any, and
-  // return the depth of the deepest location walked (0 when there is none).
-  function traverseSchema (location, schema, keyword, depth) {
-    return typeof schema === 'object' && schema !== null
-      ? traverse(location.getPropertyLocation(keyword), depth)
-      : 0
+  function addSchema (parent, location, schema, keyword, depth) {
+    if (typeof schema === 'object' && schema !== null) {
+      addLocation(parent, location.getPropertyLocation(keyword), depth)
+    }
   }
 
-  function traverseSchemaArray (location, schemas, keyword, depth) {
-    let deepest = 0
+  function addSchemaArray (parent, location, schemas, keyword, depth) {
     if (Array.isArray(schemas)) {
       const schemasLocation = location.getPropertyLocation(keyword)
       const schemasLength = schemas.length
       for (let i = 0; i < schemasLength; i++) {
-        deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(i), depth))
+        addLocation(parent, schemasLocation.getPropertyLocation(i), depth)
       }
     }
-    return deepest
   }
 
-  function traverseSchemaMap (location, schemas, keyword, depth) {
-    let deepest = 0
+  function addSchemaMap (parent, location, schemas, keyword, depth) {
     if (typeof schemas === 'object' && schemas !== null) {
       const schemasLocation = location.getPropertyLocation(keyword)
       for (const key in schemas) {
-        deepest = Math.max(deepest, traverse(schemasLocation.getPropertyLocation(key), depth))
+        addLocation(parent, schemasLocation.getPropertyLocation(key), depth)
       }
     }
-    return deepest
   }
 
-  // Returns the depth of the deepest location walked from this one.
-  function traverse (location, depth) {
+  function addLocation (parent, location, depth) {
     const schema = location.schema
-    if (!schema || typeof schema !== 'object') return 0
+    if (schema && typeof schema === 'object') {
+      traverse(parent, location, depth, false)
+    }
+  }
 
-    if (depth > context.maxDepth) {
-      throw schemaDepthError(context.maxDepth)
+  // Walks a location on its first visit, and records how its parent reaches it
+  function traverse (parent, location, depth, isRefTarget) {
+    if (depth > maxDepth) {
+      throw schemaDepthError(maxDepth)
     }
 
-    const schemaId = location.schemaId
-    const jsonPointer = location.jsonPointer
-    const fullPath = `${schemaId}#${jsonPointer}`
+    const { schema, schemaId, jsonPointer } = location
 
-    let index = visited.get(fullPath)
-    if (index === undefined) {
-      index = visitedLocations.length
-      visited.set(fullPath, index)
-      visitedLocations.push(location)
-      visitedOnPath.push(true)
-      visitedHeights.push(-1)
-    } else if (visitedOnPath[index]) {
-      // Mark all nodes in the current path that are part of the cycle
-      const pathStackLength = pathStack.length
-      for (let i = pathStack.indexOf(fullPath); i < pathStackLength; i++) {
-        context.recursivePaths.add(pathStack[i])
+    let key = `${schemaId}#${jsonPointer}`
+    let node = nodes.get(key)
+    // Two schemas can share a location string: the next ones get another key
+    while (node !== undefined && (node.location.schema !== schema || node.location.schemaId !== schemaId)) {
+      key += ' '
+      node = nodes.get(key)
+    }
+
+    const isFirstVisit = node === undefined
+    if (isFirstVisit) {
+      node = {
+        location,
+        // the nodes of its subschemas, one level deeper
+        children: null,
+        // the node its $ref resolves to, at the same depth
+        refTarget: null,
+        // the order of the first visits, and the lowest one known to be
+        // reachable in its component
+        index: nodes.size,
+        lowLink: nodes.size,
+        // the upper bound of the depth below it, or -1 until its component is closed
+        height: -1,
+        // the merges that failed below it
+        failedMerges: 0,
+        isTarget: false,
+        isOnPath: false
       }
-      pathStackHits++
-      return depth
+      nodes.set(key, node)
+      open.push(node)
+    }
+
+    if (isRefTarget) {
+      parent.refTarget = node
+      node.isTarget = true
+    } else if (parent !== null) {
+      if (parent.children === null) {
+        parent.children = [node]
+      } else {
+        parent.children.push(node)
+      }
+    }
+
+    if (isFirstVisit) {
+      const failedMergesBefore = context.unmemoizedMerges
+      walk(node, schema, depth)
+      node.failedMerges = Math.min(context.unmemoizedMerges - failedMergesBefore, MAX_FAILED_MERGES)
     } else {
-      const known = visitedLocations[index]
-      unambiguous = unambiguous && known.schema === schema && known.schemaId === schemaId
-      const height = visitedHeights[index]
-      if (unambiguous && height !== -1 && depth + height <= context.maxDepth) {
-        return depth + height
-      }
-      visitedOnPath[index] = true
+      // Take the ids that walking it again would take
+      context.unmemoizedMerges += node.failedMerges
+      schemaIdCounter += node.failedMerges
     }
+    if (node.height === -1 && node.lowLink < parent.lowLink) {
+      parent.lowLink = node.lowLink
+    }
+  }
 
-    const pathStackHitsBefore = pathStackHits
-    const unmemoizedMergesBefore = context.unmemoizedMerges
-    let deepest = depth
-    pathStack.push(fullPath)
+  function walk (node, schema, depth) {
+    const location = node.location
 
     if (schema.$ref) {
+      let target = null
       try {
-        const res = resolveRef(context, location)
-        deepest = Math.max(deepest, traverse(res, depth))
+        target = resolveRef(context, location)
       } catch (err) {
         if (!err.message.startsWith('Cannot find reference')) throw err
         // Validation will handle missing refs later
+      }
+      if (target !== null) {
+        traverse(node, target, depth, true)
       }
     }
 
     const nestedDepth = depth + 1
 
-    deepest = Math.max(
-      deepest,
-      traverseSchema(location, schema.additionalItems, 'additionalItems', nestedDepth),
-      traverseSchema(location, schema.additionalProperties, 'additionalProperties', nestedDepth),
-      traverseSchema(location, schema.contains, 'contains', nestedDepth),
-      traverseSchema(location, schema.else, 'else', nestedDepth),
-      traverseSchema(location, schema.if, 'if', nestedDepth),
-      traverseSchema(location, schema.not, 'not', nestedDepth),
-      traverseSchema(location, schema.propertyNames, 'propertyNames', nestedDepth),
-      traverseSchema(location, schema.then, 'then', nestedDepth),
-      traverseSchemaArray(location, schema.allOf, 'allOf', nestedDepth),
-      traverseSchemaArray(location, schema.anyOf, 'anyOf', nestedDepth),
-      traverseSchemaArray(location, schema.oneOf, 'oneOf', nestedDepth)
-    )
+    addSchema(node, location, schema.additionalItems, 'additionalItems', nestedDepth)
+    addSchema(node, location, schema.additionalProperties, 'additionalProperties', nestedDepth)
+    addSchema(node, location, schema.contains, 'contains', nestedDepth)
+    addSchema(node, location, schema.else, 'else', nestedDepth)
+    addSchema(node, location, schema.if, 'if', nestedDepth)
+    addSchema(node, location, schema.not, 'not', nestedDepth)
+    addSchema(node, location, schema.propertyNames, 'propertyNames', nestedDepth)
+    addSchema(node, location, schema.then, 'then', nestedDepth)
+
+    addSchemaArray(node, location, schema.allOf, 'allOf', nestedDepth)
+    addSchemaArray(node, location, schema.anyOf, 'anyOf', nestedDepth)
+    addSchemaArray(node, location, schema.oneOf, 'oneOf', nestedDepth)
 
     const items = schema.items
     if (Array.isArray(items)) {
-      deepest = Math.max(deepest, traverseSchemaArray(location, items, 'items', nestedDepth))
+      addSchemaArray(node, location, items, 'items', nestedDepth)
     } else {
-      deepest = Math.max(deepest, traverseSchema(location, items, 'items', nestedDepth))
+      addSchema(node, location, items, 'items', nestedDepth)
     }
 
-    deepest = Math.max(
-      deepest,
-      traverseSchemaMap(location, schema.definitions, 'definitions', nestedDepth),
-      traverseSchemaMap(location, schema.patternProperties, 'patternProperties', nestedDepth),
-      traverseSchemaMap(location, schema.properties, 'properties', nestedDepth)
-    )
+    addSchemaMap(node, location, schema.definitions, 'definitions', nestedDepth)
+    addSchemaMap(node, location, schema.patternProperties, 'patternProperties', nestedDepth)
+    addSchemaMap(node, location, schema.properties, 'properties', nestedDepth)
 
     const dependencies = schema.dependencies
     if (typeof dependencies === 'object' && dependencies !== null) {
       const dependenciesLocation = location.getPropertyLocation('dependencies')
       for (const key in dependencies) {
         if (!Array.isArray(dependencies[key])) {
-          deepest = Math.max(deepest, traverse(dependenciesLocation.getPropertyLocation(key), nestedDepth))
+          addLocation(node, dependenciesLocation.getPropertyLocation(key), nestedDepth)
         }
       }
     }
 
-    pathStack.pop()
-    visitedOnPath[index] = false
-    if (pathStackHits === pathStackHitsBefore && context.unmemoizedMerges === unmemoizedMergesBefore) {
-      visitedHeights[index] = deepest - depth
+    if (node.lowLink === node.index) {
+      closeComponent(node)
     }
-    return deepest
   }
-  traverse(location, 0)
+
+  // The depth below a node through its subschemas in the open component
+  function getChainHeight (node) {
+    let height = 0
+    if (node.children !== null) {
+      for (const child of node.children) {
+        if (child.height === -1) {
+          height = Math.max(height, 1 + getChainHeight(child))
+        }
+      }
+    }
+    return height
+  }
+
+  // The depth below a node through the components that are closed
+  function getClosedHeight (node) {
+    let height = node.refTarget === null ? 0 : Math.max(node.refTarget.height, 0)
+    if (node.children !== null) {
+      for (const child of node.children) {
+        if (child.height >= height) {
+          height = child.height + 1
+        }
+      }
+    }
+    return height
+  }
+
+  // Sets the height of the nodes opened since `first`, its component
+  function closeComponent (first) {
+    if (open[open.length - 1] === first) {
+      open.pop()
+      first.height = getClosedHeight(first)
+      return
+    }
+
+    // Inside the component a path goes down through the subschemas of a
+    // location to a $ref and continues from its target, each time another one.
+    // The step back to a location it has met is part of such a chain.
+    const component = open.splice(open.lastIndexOf(first))
+    const refTargetsInside = new Set()
+    let height = 0
+    for (const node of component) {
+      height = Math.max(height, getClosedHeight(node))
+      if (node.refTarget !== null && node.refTarget.height === -1) {
+        refTargetsInside.add(node.refTarget)
+      }
+      const { schemaId, jsonPointer } = node.location
+      context.recursivePaths.add(`${schemaId}#${jsonPointer}`)
+    }
+
+    // The path starts at one of these targets, or at any other location
+    let firstHeight = 0
+    for (const node of component) {
+      if (refTargetsInside.has(node)) {
+        height += getChainHeight(node)
+      } else {
+        firstHeight = Math.max(firstHeight, getChainHeight(node))
+      }
+    }
+    height += firstHeight
+
+    for (const node of component) {
+      node.height = height
+    }
+  }
+
+  // Only a reference can enter a node other than through its unique
+  // schema parent. Track the targets on the path, so visiting them in a
+  // different order can reuse a completed search with the same exclusions.
+  let nextBit = 1n
+  function isTooDeep (node, depth, path) {
+    if (depth > maxDepth) return true
+    if (node.isOnPath || depth + node.height <= maxDepth) return false
+
+    if (node.isTarget) {
+      if (node.checked === undefined) {
+        node.checked = new Map()
+        node.bit = nextBit
+        nextBit <<= 1n
+      }
+      path |= node.bit
+      if (node.checked.get(path) >= depth) return false
+    }
+
+    node.isOnPath = true
+    if (node.refTarget !== null && isTooDeep(node.refTarget, depth, path)) return true
+    if (node.children !== null) {
+      for (const child of node.children) {
+        if (isTooDeep(child, depth + 1, path)) return true
+      }
+    }
+    node.isOnPath = false
+    if (node.isTarget) node.checked.set(path, depth)
+    return false
+  }
+
+  let error = null
+  try {
+    traverse(null, location, 0, false)
+  } catch (err) {
+    // The depth error comes first if a path that was complete by then is too deep
+    error = err
+    for (const node of open) {
+      node.height = Infinity
+    }
+  }
+  const root = nodes.values().next().value
+  if (root.height > maxDepth && isTooDeep(root, 0, 0n)) {
+    throw schemaDepthError(maxDepth)
+  }
+  if (error !== null) throw error
 }
 
 function buildConstSerializer (location, input) {
