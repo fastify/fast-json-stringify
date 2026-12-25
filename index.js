@@ -1718,13 +1718,24 @@ function buildArray (context, location, input) {
         `
       }
 
-      if (schema.additionalItems) {
+      if (schema.additionalItems === true) {
         functionCode += `
         for (let i = ${itemsSchema.length}; i < arrayLength; i++) {
           if (i) {
             json += JSON_STR_COMMA
           }
           json += JSON.stringify(obj[i]) ?? JSON_STR_NULL
+        }`
+      } else if (schema.additionalItems) {
+        const value = `value_additional_${context.uid++}`
+        const code = buildValue(context, location.getPropertyLocation('additionalItems'), value)
+        functionCode += `
+        for (let i = ${itemsSchema.length}; i < arrayLength; i++) {
+          if (i) {
+            json += JSON_STR_COMMA
+          }
+          const ${value} = obj[i]
+          ${code}
         }`
       }
     } else {
@@ -1810,11 +1821,20 @@ function buildArray (context, location, input) {
         `
     }
 
-    if (schema.additionalItems) {
+    if (schema.additionalItems === true) {
       inlinedCode += `
         for (let i = ${itemsSchema.length}; i < arrayLength_${objVar}; i++) {
           !addComma_${localUid} && (addComma_${localUid} = true) || (json += JSON_STR_COMMA)
           json += JSON.stringify(${objVar}[i]) ?? JSON_STR_NULL
+        }`
+    } else if (schema.additionalItems) {
+      const value = `value_additional_${context.uid++}`
+      const code = buildValue(context, location.getPropertyLocation('additionalItems'), value)
+      inlinedCode += `
+        for (let i = ${itemsSchema.length}; i < arrayLength_${objVar}; i++) {
+          !addComma_${localUid} && (addComma_${localUid} = true) || (json += JSON_STR_COMMA)
+          const ${value} = ${objVar}[i]
+          ${code}
         }`
     }
   } else {
