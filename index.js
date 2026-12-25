@@ -100,6 +100,38 @@ const MAX_FAILED_MERGES = 1e6
 
 let schemaIdCounter = 0
 
+// A content key for schemas and schema values. Unlike JSON.stringify(), it
+// keeps values that JSON cannot represent (undefined, functions, symbols and
+// BigInt) distinct from omitted or null values, and preserves object key order
+// because property order affects the serialized output.
+function schemaKey (value) {
+  const type = typeof value
+  if (type === 'string') return 's' + JSON.stringify(value)
+  if (type === 'number') return 'n' + (Object.is(value, -0) ? '-0' : String(value))
+  if (type === 'bigint') return 'i' + value.toString()
+  if (type === 'boolean') return value ? 't' : 'f'
+  if (value === null) return 'z'
+  if (type === 'undefined') return 'u'
+  if (type === 'function') return 'f' + JSON.stringify(Function.prototype.toString.call(value))
+  if (type === 'symbol') return 'y' + JSON.stringify(String(value))
+  if (Array.isArray(value)) {
+    let result = '['
+    for (let i = 0; i < value.length; i++) {
+      if (i !== 0) result += ','
+      result += schemaKey(value[i])
+    }
+    return result + ']'
+  }
+  let result = '{'
+  let first = true
+  for (const key of Object.keys(value)) {
+    if (!first) result += ','
+    first = false
+    result += JSON.stringify(key) + ':' + schemaKey(value[key])
+  }
+  return result + '}'
+}
+
 // Ajv is most of the load time and few schemas need it: loaded on first use.
 let Validator = null
 function loadValidator () {
@@ -142,7 +174,7 @@ const HAS_REF = 1
 const HAS_ID = 2
 const NEEDS_REF_WALK = 4
 
-function assertObjectDepth (schema, maxDepth, name) {
+function assertObjectDepth (schema, maxDepth, name, reservedSchemaIds) {
   if (typeof schema !== 'object' || schema === null) return 0
 
   // Iterative depth-first walk. `values` and `depths` hold the pending nodes.
@@ -174,6 +206,9 @@ function assertObjectDepth (schema, maxDepth, name) {
     // Read the way RefResolver.addSchema reads it, on the same objects
     if (value.$id !== undefined) {
       flags |= HAS_ID
+      if (typeof value.$id === 'string' && value.$id.charAt(0) !== '#') {
+        reservedSchemaIds.add(value.$id)
+      }
     }
 
     for (const key in value) {
@@ -336,7 +371,16 @@ function resolveRef (context, location) {
       ))
     }
 
-    location = new Location(schema, schemaId, jsonPointer)
+    if (
+      typeof schema === 'object' &&
+      schema !== null &&
+      typeof schema.$id === 'string' &&
+      schema.$id.charAt(0) !== '#'
+    ) {
+      location = new Location(schema, schema.$id, '#')
+    } else {
+      location = new Location(schema, schemaId, jsonPointer)
+    }
   }
 
   if (siblingLocations.length === 0) {
@@ -345,11 +389,11 @@ function resolveRef (context, location) {
 
   // Keyed by content, not by identity: a merged schema is cloned on every
   // merge, so a recursive $ref would otherwise be merged again on each level.
-  const mergedSchemaKey = location.getSchemaRef() + JSON.stringify(siblingLocations.map((l) => l.schema))
+  const mergedSchemaKey = schemaKey([location.getSchemaRef(), ...siblingLocations.map((l) => l.schema)])
 
   let mergedSchemaId = context.mergedRefsIds.get(mergedSchemaKey)
   if (mergedSchemaId === undefined) {
-    mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+    mergedSchemaId = generateMergedSchemaId(context)
     // Until the merge is memoized below, resolving this $ref again takes
     // another id: detectRecursiveSchemas must count a repeat of this call.
     context.unmemoizedMerges++
@@ -411,6 +455,23 @@ function getSchemaId (schema, rootSchemaId) {
     return schema.$id
   }
   return rootSchemaId
+}
+
+function generateRootSchemaId (reservedSchemaIds) {
+  let rootSchemaId
+  do {
+    rootSchemaId = `__fjs_root_${schemaIdCounter++}`
+  } while (reservedSchemaIds.has(rootSchemaId))
+  return rootSchemaId
+}
+
+function generateMergedSchemaId (context) {
+  const refResolver = getRefResolver(context)
+  let mergedSchemaId
+  do {
+    mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+  } while (refResolver.hasSchema(mergedSchemaId))
+  return mergedSchemaId
 }
 
 // a schema ref on a comment line of the generated code: a line terminator in a property name
@@ -620,12 +681,25 @@ function build (schema, options) {
   options = options || {}
 
   const maxDepth = getMaxDepth(options)
+  const reservedSchemaIds = new Set()
   // assertObjectDepth also reports whether any $ref appears; recursive-schema
   // detection is only needed when $ref can form cycles.
-  const schemaFlags = assertObjectDepth(schema, maxDepth)
+  const schemaFlags = assertObjectDepth(schema, maxDepth, undefined, reservedSchemaIds)
   let hasRef = (schemaFlags & HAS_REF) !== 0
   assertSchemaDepth(schema, maxDepth)
   isValidSchema(schema)
+
+  let optionsSchemas = null
+  if (options.schema) {
+    optionsSchemas = []
+    for (const key in options.schema) {
+      const optionSchema = options.schema[key]
+      const schemaId = getSchemaId(optionSchema, key)
+      reservedSchemaIds.add(key)
+      const flags = assertObjectDepth(optionSchema, maxDepth, key, reservedSchemaIds)
+      optionsSchemas.push({ key, schema: optionSchema, schemaId, flags })
+    }
+  }
 
   const context = {
     functions: [],
@@ -634,7 +708,7 @@ function build (schema, options) {
     options,
     schema,
     refResolver: null,
-    rootSchemaId: schema.$id || `__fjs_root_${schemaIdCounter++}`,
+    rootSchemaId: schema.$id || generateRootSchemaId(reservedSchemaIds),
     validatorSchemasIds: new Set(),
     validatorSchemaRefs: new Set(),
     validatorFunctions: new Map(),
@@ -659,18 +733,16 @@ function build (schema, options) {
     getRefResolver(context)
   }
 
-  if (options.schema) {
+  if (optionsSchemas !== null) {
     const refResolver = getRefResolver(context)
-    for (const key in options.schema) {
-      const schema = options.schema[key]
-      const schemaId = getSchemaId(schema, key)
+    for (const { key, schema: optionSchema, schemaId, flags } of optionsSchemas) {
       if (!refResolver.hasSchema(schemaId)) {
-        if ((assertObjectDepth(schema, maxDepth, key) & HAS_REF) !== 0) {
+        if ((flags & HAS_REF) !== 0) {
           hasRef = true
         }
-        assertSchemaDepth(schema, maxDepth, key)
-        isValidSchema(schema, key)
-        refResolver.addSchema(schema, key)
+        assertSchemaDepth(optionSchema, maxDepth, key)
+        isValidSchema(optionSchema, key)
+        refResolver.addSchema(optionSchema, key)
       }
     }
   }
@@ -2355,7 +2427,7 @@ function buildAllOf (context, location, input) {
     return buildValue(context, mergedLocation, input)
   }
 
-  mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+  mergedSchemaId = generateMergedSchemaId(context)
   context.mergedSchemasIds.set(schema, mergedSchemaId)
 
   const { allOf, ...schemaWithoutAllOf } = location.schema
@@ -2438,10 +2510,10 @@ function buildOneOf (context, location, input) {
           location.schemaId,
           location.jsonPointer
         )
-        const mergedSchemaKey = resolvedLocation.getSchemaRef() + JSON.stringify(siblingLocation.schema)
+        const mergedSchemaKey = schemaKey([resolvedLocation.getSchemaRef(), siblingLocation.schema])
         let mergedSchemaId = context.mergedRefsIds.get(mergedSchemaKey)
         if (mergedSchemaId === undefined) {
-          mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+          mergedSchemaId = generateMergedSchemaId(context)
           mergeLocations(context, mergedSchemaId, [siblingLocation, resolvedLocation])
           context.mergedRefsIds.set(mergedSchemaKey, mergedSchemaId)
         }
@@ -2456,7 +2528,7 @@ function buildOneOf (context, location, input) {
       if (mergedSchemaId) {
         mergedLocation = getMergedLocation(context, mergedSchemaId)
       } else {
-        mergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+        mergedSchemaId = generateMergedSchemaId(context)
         context.mergedSchemasIds.set(optionSchema, mergedSchemaId)
 
         mergedLocation = mergeLocations(context, mergedSchemaId, [
@@ -2534,7 +2606,7 @@ function buildIfThenElse (context, location, input) {
     if (thenMergedSchemaId) {
       thenMergedLocation = getMergedLocation(context, thenMergedSchemaId)
     } else {
-      thenMergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+      thenMergedSchemaId = generateMergedSchemaId(context)
       context.mergedSchemasIds.set(thenSchema, thenMergedSchemaId)
 
       thenMergedLocation = mergeLocations(context, thenMergedSchemaId, [
@@ -2560,7 +2632,7 @@ function buildIfThenElse (context, location, input) {
   if (elseMergedSchemaId) {
     elseMergedLocation = getMergedLocation(context, elseMergedSchemaId)
   } else {
-    elseMergedSchemaId = `__fjs_merged_${schemaIdCounter++}`
+    elseMergedSchemaId = generateMergedSchemaId(context)
     context.mergedSchemasIds.set(elseSchema, elseMergedSchemaId)
 
     elseMergedLocation = mergeLocations(context, elseMergedSchemaId, [
