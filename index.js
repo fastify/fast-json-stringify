@@ -594,11 +594,55 @@ function isTypeOnlyBranch (schema) {
   return true
 }
 
+// The test Ajv generates for a branch whose only keyword is `required`, with
+// the default Ajv options.
+function buildRequiredOnlyTest (schema, input) {
+  const required = schema.required
+  let present = ''
+  for (let i = 0; i < required.length; i++) {
+    if (i !== 0) present += ' && '
+    present += `${input}[${JSON.stringify(required[i])}] !== undefined`
+  }
+  // `required` accepts every value that is not an object
+  return `(!${AJV_TYPE_TESTS.object(input)} || (${present}))`
+}
+
+// From 200 `enum` values on, Ajv compares in a loop (its `loopEnum` default).
+const MAX_INLINE_ENUM_VALUES = 199
+
+// The same as buildRequiredOnlyTest() for a branch with only an `enum` of
+// primitive values.
+function buildEnumOnlyTest (context, schema, input) {
+  const values = schema.enum
+  if (
+    context.options.ajv !== undefined ||
+    !Array.isArray(values) ||
+    values.length > MAX_INLINE_ENUM_VALUES ||
+    Object.keys(schema).length !== 1
+  ) return null
+
+  let test = ''
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]
+    if (typeof value === 'object' && value !== null) return null
+    if (i !== 0) test += ' || '
+    test += `${input} === ${JSON.stringify(value)}`
+  }
+  return `(${test})`
+}
+
 // Tests the type of an anyOf/oneOf branch, and the format of a string where
 // that is cheap, before calling its validator: a failed validation allocates an
 // error. A branch with only `type` needs no validator call.
-function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes) {
+function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes, inlineRequired) {
   const schema = location.schema
+  const inlineTest = (inlineRequired ? buildRequiredOnlyTest(schema, input) : null) ?? buildEnumOnlyTest(context, schema, input)
+  if (inlineTest !== null) {
+    const schemaRef = getValidatorSchemaRef(context, location)
+    context.validatorSchemaRefs.add(schemaRef)
+    return `${buildValidator(getValidatorName(context, schemaRef), schemaRef)} && ${inlineTest}`
+  }
+
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
   if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
@@ -2485,6 +2529,12 @@ function buildOneOf (context, location, input) {
   const sameTypes = haveSameBranchTypes(branchesTypes)
   const branches = new Array(oneOfs.length)
   let lastObjectBranch = -1
+  // Keep wide and mixed unions on Ajv. Long chains of property loads can
+  // be much slower than a loop when object shapes vary between calls.
+  const inlineRequired = type === 'oneOf' && context.options.ajv === undefined &&
+    oneOfs.every(option => Array.isArray(option.required) &&
+      option.required.length > 0 && option.required.length <= 8 &&
+      Object.keys(option).length === 1)
 
   for (let index = 0, oneOfsLength = oneOfs.length; index < oneOfsLength; index++) {
     const optionLocation = oneOfsLocation.getPropertyLocation(index)
@@ -2542,7 +2592,7 @@ function buildOneOf (context, location, input) {
 
     branches[index] = {
       stringBranch,
-      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes),
+      condition: buildTypedBranchValidation(context, optionLocation, input, branchesTypes[index], sameTypes, inlineRequired),
       nestedResult
     }
   }
