@@ -268,3 +268,37 @@ test('object walk accepts shared objects and rejects only cycles on the path', (
     { message: '"s" schema is invalid: data must be object,boolean' }
   )
 })
+
+test('a definition shared by several references counts the depth of each one', (t) => {
+  // A definition reached through several $refs is walked once and its height
+  // reused: compare with the same schema where every $ref has its own copy.
+  const leaf = () => ({
+    type: 'object',
+    properties: { a: { type: 'object', properties: { b: { type: 'string' } } } }
+  })
+  const deep = (ref) => ({
+    type: 'object',
+    properties: { c: { type: 'object', properties: { d: { $ref: ref } } } }
+  })
+  const shapes = [
+    (ref1, ref2) => ({ type: 'object', properties: { x: { $ref: ref1 }, y: deep(ref2) } }),
+    (ref1, ref2) => ({ type: 'object', properties: { y: deep(ref1), x: { $ref: ref2 } } }),
+    (ref1, ref2) => ({ type: 'array', items: [{ $ref: ref1 }, { anyOf: [deep(ref2)] }] })
+  ]
+  const run = (schema, maxDepth) => {
+    try {
+      return build(schema, { maxDepth })({ x: { a: { b: 'v' } }, y: { c: { d: { a: { b: 'w' } } } } })
+    } catch (err) {
+      return err.message
+    }
+  }
+
+  t.plan(shapes.length * 10)
+  for (const shape of shapes) {
+    for (let maxDepth = 1; maxDepth <= 10; maxDepth++) {
+      const shared = { definitions: { leaf: leaf() }, ...shape('#/definitions/leaf', '#/definitions/leaf') }
+      const copies = { definitions: { leaf1: leaf(), leaf2: leaf() }, ...shape('#/definitions/leaf1', '#/definitions/leaf2') }
+      t.assert.equal(run(shared, maxDepth), run(copies, maxDepth), `maxDepth ${maxDepth}`)
+    }
+  }
+})
