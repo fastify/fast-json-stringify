@@ -11,7 +11,7 @@
     "benchmark": "node --expose-gc ./benchmark/bench-cmp-lib.js",
     "lint": "eslint",
     "lint:fix": "eslint --fix",
-    "test:typescript": "tstyche",
+    "test:typescript": "tstyche --target \">=6.0 <8.0\"",
     "test:unit": "c8 --100 --all --include=index.js --include=lib/**/*.js --exclude=lib/schema-validator.js node --test",
     "test": "npm run test:unit && npm run test:typescript"
   },
@@ -68,7 +68,7 @@
     "json-accelerator": "^0.1.7",
     "neostandard": "^0.13.0",
     "tinybench": "^6.0.0",
-    "tstyche": "^7.1.0",
+    "tstyche": "^8.0.0",
     "typebox": "^1.0.81",
     "typescript": "~6.0.2",
     "webpack": "^5.104.1"
