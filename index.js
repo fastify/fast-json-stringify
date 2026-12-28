@@ -152,9 +152,9 @@ function loadMergeError () {
   return MergeError || (MergeError = require('@fastify/merge-json-schemas').MergeError)
 }
 
-let buildProjection = null
-function loadBuildProjection () {
-  return buildProjection || (buildProjection = require('./lib/projection').buildProjection)
+let projectionModule = null
+function loadProjection () {
+  return projectionModule || (projectionModule = require('./lib/projection'))
 }
 
 function getMaxDepth (options) {
@@ -864,7 +864,7 @@ function build (schema, options) {
   // mechanism arrays are not projectable (projectArrays), and a schema that
   // contains one is left to the string codegen below.
   if (context.objectMechanism === 'native' && projectionTier !== 0) {
-    projection = loadBuildProjection()(location, {
+    projection = loadProjection().buildProjection(location, {
       resolve: (location) => resolveRef(context, location),
       pointer: (location) => getSafeSchemaRef(context, location),
       validate: (location, input) => {
@@ -872,14 +872,21 @@ function build (schema, options) {
         return buildBranchValidation(context, location, input)
       },
       projectArrays: context.largeArrayMechanism !== 'json-stringify',
-      ignoredSiblings: IGNORED_REF_SIBLING_KEYWORDS
+      ignoredSiblings: IGNORED_REF_SIBLING_KEYWORDS,
+      // a standalone module has to carry its helpers, the serializers built
+      // in this process share one copy of them
+      inlineHelpers: options.mode === 'standalone'
     }, projectionTier === 1)
   }
   if (projection === null) {
     code = buildValue(context, location, 'input')
   }
 
-  let contextFunctionCode = `
+  // The code of the projection uses none of the serializer functions and
+  // constants of the string codegen.
+  let contextFunctionCode = projection !== null
+    ? ''
+    : `
     ${serializerFns}
     const JSON_STR_BEGIN_OBJECT = '{'
     const JSON_STR_END_OBJECT = '}'
@@ -892,6 +899,8 @@ function build (schema, options) {
     const JSON_STR_EMPTY_ARRAY = JSON_STR_BEGIN_ARRAY + JSON_STR_END_ARRAY
     const JSON_STR_EMPTY_STRING = JSON_STR_QUOTE + JSON_STR_QUOTE
     const JSON_STR_NULL = 'null'
+  `
+  contextFunctionCode += `
     ${[...context.validatorFunctions.values()].map((name) => `let ${name}`).join('\n    ')}
     ${context.hasPatternKeys ? KEY_SERIALIZER : ''}
     ${context.hasObjectToJSONTest ? OBJECT_TO_JSON_TEST : ''}
@@ -923,6 +932,9 @@ function build (schema, options) {
   }
 
   const serializer = new Serializer(options)
+  if (projection !== null && options.mode !== 'standalone') {
+    serializer.projection = loadProjection().getProjectionHelpers()
+  }
   // Ajv construction dominates tiny build() cost. Only create a Validator when
   // generated code needs a schema validator (anyOf/oneOf/if-then-else), or when
   // debug mode exposes the instance. Standalone already emits `validator = null`
