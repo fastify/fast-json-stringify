@@ -304,3 +304,28 @@ test('patternProperties - keys tested with string methods match the regular expr
     }
   }
 })
+
+test('patternProperties keys with line terminators', (t) => {
+  const patterns = ['a\nb', '^a\rb$', 'a\u2028b', 'a\u2029', 'a\\\nb', 'a\\\\\nb', '\n|x']
+  const keys = ['a\nb', 'a\rb', 'a\u2028b', 'a\u2029', 'a\\\nb', 'a\\nb', 'ab', '\n', 'x', 'y']
+  const input = {}
+  for (const key of keys) input[key] = key
+
+  t.plan(patterns.length * 2)
+  for (const objectMechanism of ['native', 'default']) {
+    for (const pattern of patterns) {
+      const stringify = build({
+        type: 'object',
+        patternProperties: { [pattern]: { type: 'string' } },
+        additionalProperties: false
+      }, { objectMechanism })
+
+      const regExp = new RegExp(pattern)
+      const expected = {}
+      for (const key of Object.keys(input)) {
+        if (regExp.test(key)) expected[key] = key
+      }
+      t.assert.equal(stringify(input), JSON.stringify(expected), `${objectMechanism} ${JSON.stringify(pattern)}`)
+    }
+  }
+})
