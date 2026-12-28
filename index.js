@@ -1036,8 +1036,15 @@ const LITERAL_PATTERN = /^(\^?)((?:[A-Za-z0-9_ !"#%&',:;<=>@~-]|\\[!-/:-@[-^`{-~
 // indexed by (anchored at the start) + 2 * (anchored at the end)
 const LITERAL_PATTERN_TESTS = ['.includes(', '.startsWith(', '.endsWith(', ' === (']
 
+// A line terminator ends a regular expression literal, so write it as an escape.
+// An escaped terminator (an odd number of backslashes) loses one backslash.
+const LINE_TERMINATOR_ESCAPES = { '\n': '\\n', '\r': '\\r', '\u2028': '\\u2028', '\u2029': '\\u2029' }
+
 function buildPatternTest (pattern, keyVar) {
-  const source = pattern.replace(/\\*\//g, '\\/')
+  const source = pattern
+    .replace(/(?<!\\)\\*\//g, '\\/')
+    .replace(/(?<!\\)(\\*)([\n\r\u2028\u2029])/g, (_, slashes, terminator) =>
+      (slashes.length % 2 === 1 ? slashes.slice(1) : slashes) + LINE_TERMINATOR_ESCAPES[terminator])
   const literal = LITERAL_PATTERN.exec(source)
   if (literal !== null) {
     const text = JSON.stringify(literal[2].replace(/\\(.)/g, '$1'))
@@ -1191,7 +1198,7 @@ const STRING_WRITER = [
   { quote: '', write: 'asString', close: '' }
 ][Number(require('./lib/v8').HAS_FAST_JSON_STRINGIFY)]
 
-const STRING_DATE_FORMATS = { 'date-time': 'asDateTime', date: 'asDate', time: 'asTime' }
+const STRING_DATE_FORMATS = { __proto__: null, 'date-time': 'asDateTime', date: 'asDate', time: 'asTime' }
 
 // A schema that only says "string": a plain string, a nullable one or one with
 // a date format. Anything that changes how the value is chosen or written
