@@ -245,6 +245,12 @@ And nested ones, too.
 | `date`      | `2020-04-03`               |
 | `time`      | `09:11:08`                 |
 
+**Note**: for a `Date` object, `date-time` is serialized in UTC, the same string as
+`toISOString()`, while `date` and `time` are serialized in the time zone of the running process.
+The examples above are the same instant only when that time zone is UTC. For example,
+`new Date('2020-04-03T20:30:00Z')` is written as `"2020-04-03"` and `"20:30:00"` in UTC, but as
+`"2020-04-04"` and `"02:00:00"` in UTC+05:30.
+
 **Note**: In the case of a string formatted Date and not Date Object, the value is not reformatted nor validated: it should already be properly formatted. It is only escaped, so that the resulting document is always valid JSON.
 
 Example with a Date object:
@@ -461,6 +467,45 @@ const stringify = fastJson({
     ]
   }
 })
+```
+
+At an *anyOf* or *oneOf* node, branch selection validates the input before
+serializing the selected branch. For object schemas, this includes checking
+required properties on nested objects before calling their `toJSON()` methods.
+An object whose required properties exist only in its `toJSON()` result can
+therefore fail to match any branch, even if it serializes successfully with the
+same object schema outside *anyOf* or *oneOf*.
+
+Convert those objects before passing them to `stringify`:
+
+```javascript
+const stringify = fastJson({
+  oneOf: [{
+    type: 'object',
+    properties: {
+      balance: {
+        type: 'object',
+        properties: {
+          value: { type: 'number' }
+        },
+        required: ['value']
+      }
+    },
+    required: ['balance']
+  }, {
+    type: 'null'
+  }]
+})
+
+const balance = {
+  amount: 100,
+  toJSON () {
+    return { value: this.amount }
+  }
+}
+
+console.log(stringify({ balance: balance.toJSON() })) // '{"balance":{"value":100}}'
+stringify({ balance }) // throws: The value of '#' does not match schema definition.
 ```
 
 <a name="if-then-else"></a>
