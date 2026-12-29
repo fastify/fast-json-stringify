@@ -286,6 +286,7 @@ function assertSchemaDepth (schema, maxDepth, name) {
     pushSchemaArray(schemas, depths, currentSchema.allOf, nestedDepth)
     pushSchemaArray(schemas, depths, currentSchema.anyOf, nestedDepth)
     pushSchemaArray(schemas, depths, currentSchema.oneOf, nestedDepth)
+    pushSchemaArray(schemas, depths, currentSchema.prefixItems, nestedDepth)
 
     const items = currentSchema.items
     if (Array.isArray(items)) {
@@ -987,6 +988,7 @@ const objectKeywords = [
 
 const arrayKeywords = [
   'items',
+  'prefixItems',
   'additionalItems',
   'maxItems',
   'minItems',
@@ -1681,18 +1683,33 @@ function buildArray (context, location, input) {
   const schema = location.schema
 
   let itemsLocation = location.getPropertyLocation('items')
-  // `items: false` next to `prefixItems` only closes the tuple. `prefixItems` is
-  // not supported, so its items are still written as they are.
-  if (!itemsLocation.schema && (itemsLocation.schema !== false || schema.prefixItems !== undefined)) {
+  // JSON Schema 2020-12 tuple form: `prefixItems` schemas apply to the
+  // leading items and `items` applies to the rest (`items: false` closes
+  // the tuple, no `items` writes the rest as they are). The legacy form
+  // puts the tuple in `items` and the rest in `additionalItems`.
+  const prefixItems = Array.isArray(schema.prefixItems) && !Array.isArray(schema.items)
+    ? schema.prefixItems
+    : null
+  if (!prefixItems && !itemsLocation.schema && itemsLocation.schema !== false) {
     itemsLocation.schema = {}
   }
 
-  if (itemsLocation.schema.$ref) {
+  if (itemsLocation.schema && itemsLocation.schema.$ref) {
     itemsLocation = resolveRef(context, itemsLocation)
   }
 
   const itemsSchema = itemsLocation.schema
-  const plainStringFastPath = context.largeArrayMechanism !== 'json-stringify' &&
+  const tupleLocation = prefixItems ? location.getPropertyLocation('prefixItems') : itemsLocation
+  const tupleSchema = prefixItems || (Array.isArray(itemsSchema) ? itemsSchema : null)
+  const restSchema = prefixItems ? schema.items : schema.additionalItems
+  const restIsSchema = Boolean(prefixItems) &&
+    restSchema !== undefined && restSchema !== true && restSchema !== false
+  const restRaw = prefixItems
+    ? restSchema === undefined || restSchema === true
+    : Boolean(schema.additionalItems)
+  const tupleClosed = Boolean(tupleSchema) && !restRaw && !restIsSchema
+  const plainStringFastPath = !tupleSchema &&
+    context.largeArrayMechanism !== 'json-stringify' &&
     !Array.isArray(itemsSchema) &&
     isPlainStringItemsSchema(itemsSchema)
 
@@ -1707,7 +1724,7 @@ function buildArray (context, location, input) {
   const jsonPointer = location.jsonPointer || ''
   const fullPath = `${schemaId}#${jsonPointer}`
 
-  if (context.recursivePaths.has(fullPath) || context.buildingSet.has(schema) || schemaId !== '') {
+  if (context.recursivePaths.has(fullPath) || context.buildingSet.has(schema) || schemaId !== '' || restIsSchema) {
     const functionName = generateFuncName(context)
     context.functionsNamesBySchema.set(schema, functionName)
 
@@ -1727,10 +1744,10 @@ function buildArray (context, location, input) {
     const arrayLength = obj.length
   `
 
-    if (!schema.additionalItems && Array.isArray(itemsSchema)) {
+    if (tupleClosed) {
       functionCode += `
-      if (arrayLength > ${itemsSchema.length}) {
-        throw new Error(\`Item at ${itemsSchema.length} does not match schema definition.\`)
+      if (arrayLength > ${tupleSchema.length}) {
+        throw new Error(\`Item at ${tupleSchema.length} does not match schema definition.\`)
       }
     `
     }
@@ -1745,7 +1762,7 @@ function buildArray (context, location, input) {
       }
       `
     } else {
-      const fastPath = getPrimitiveArrayFastPathCondition(itemsSchema)
+      const fastPath = tupleSchema ? null : getPrimitiveArrayFastPathCondition(itemsSchema)
       if (fastPath) {
         const valueCode = buildValue(context, itemsLocation, 'v')
         functionCode += `
@@ -1784,10 +1801,10 @@ function buildArray (context, location, input) {
     json += JSON_STR_BEGIN_ARRAY
   `
 
-    if (Array.isArray(itemsSchema)) {
-      for (let i = 0, itemsSchemaLength = itemsSchema.length; i < itemsSchemaLength; i++) {
-        let item = itemsSchema[i]
-        let itemLocation = itemsLocation.getPropertyLocation(i)
+    if (tupleSchema) {
+      for (let i = 0, itemsSchemaLength = tupleSchema.length; i < itemsSchemaLength; i++) {
+        let item = tupleSchema[i]
+        let itemLocation = tupleLocation.getPropertyLocation(i)
         if (itemLocation.schema.$ref) {
           itemLocation = resolveRef(context, itemLocation)
           item = itemLocation.schema
@@ -1809,13 +1826,23 @@ function buildArray (context, location, input) {
         `
       }
 
-      if (schema.additionalItems) {
+      if (restRaw) {
         functionCode += `
-        for (let i = ${itemsSchema.length}; i < arrayLength; i++) {
+        for (let i = ${tupleSchema.length}; i < arrayLength; i++) {
           if (i) {
             json += JSON_STR_COMMA
           }
           json += JSON.stringify(obj[i]) ?? JSON_STR_NULL
+        }`
+      } else if (restIsSchema) {
+        const restCode = buildValue(context, itemsLocation, 'value')
+        functionCode += `
+        for (let i = ${tupleSchema.length}; i < arrayLength; i++) {
+          if (i) {
+            json += JSON_STR_COMMA
+          }
+          const value = obj[i]
+          ${restCode}
         }`
       }
     } else {
@@ -1853,10 +1880,10 @@ function buildArray (context, location, input) {
       const arrayLength_${objVar} = ${objVar}.length
   `
 
-  if (!schema.additionalItems && Array.isArray(itemsSchema)) {
+  if (tupleClosed) {
     inlinedCode += `
-      if (arrayLength_${objVar} > ${itemsSchema.length}) {
-        throw new Error(\`Item at ${itemsSchema.length} does not match schema definition.\`)
+      if (arrayLength_${objVar} > ${tupleSchema.length}) {
+        throw new Error(\`Item at ${tupleSchema.length} does not match schema definition.\`)
       }
     `
   }
@@ -1876,12 +1903,12 @@ function buildArray (context, location, input) {
     json += JSON_STR_BEGIN_ARRAY
   `
 
-  if (Array.isArray(itemsSchema)) {
+  if (tupleSchema) {
     const localUid = context.uid++
     inlinedCode += `let addComma_${localUid} = false\n`
-    for (let i = 0, itemsSchemaLength = itemsSchema.length; i < itemsSchemaLength; i++) {
-      let item = itemsSchema[i]
-      let itemLocation = itemsLocation.getPropertyLocation(i)
+    for (let i = 0, itemsSchemaLength = tupleSchema.length; i < itemsSchemaLength; i++) {
+      let item = tupleSchema[i]
+      let itemLocation = tupleLocation.getPropertyLocation(i)
       if (itemLocation.schema.$ref) {
         itemLocation = resolveRef(context, itemLocation)
         item = itemLocation.schema
@@ -1901,9 +1928,9 @@ function buildArray (context, location, input) {
         `
     }
 
-    if (schema.additionalItems) {
+    if (restRaw) {
       inlinedCode += `
-        for (let i = ${itemsSchema.length}; i < arrayLength_${objVar}; i++) {
+        for (let i = ${tupleSchema.length}; i < arrayLength_${objVar}; i++) {
           !addComma_${localUid} && (addComma_${localUid} = true) || (json += JSON_STR_COMMA)
           json += JSON.stringify(${objVar}[i]) ?? JSON_STR_NULL
         }`
@@ -2297,6 +2324,7 @@ function detectRecursiveSchemas (context, location) {
     addSchemaArray(node, location, schema.allOf, 'allOf', nestedDepth)
     addSchemaArray(node, location, schema.anyOf, 'anyOf', nestedDepth)
     addSchemaArray(node, location, schema.oneOf, 'oneOf', nestedDepth)
+    addSchemaArray(node, location, schema.prefixItems, 'prefixItems', nestedDepth)
 
     const items = schema.items
     if (Array.isArray(items)) {
