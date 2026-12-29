@@ -1211,3 +1211,81 @@ test('anyOf/oneOf branches with only `enum` select the same branch as the Ajv va
     }
   }
 })
+
+test('anyOf/oneOf branches with constant properties select the same branch as the Ajv validators', (t) => {
+  const branch = (value, schema) => ({
+    type: 'object',
+    required: ['kind', 'id'],
+    properties: { kind: schema, id: { type: 'integer' }, [`only_${value}`]: { type: 'string' } }
+  })
+  const constant = (value) => branch(value, { const: value })
+  const single = (value) => branch(value, { type: 'string', enum: [value] })
+  const special = 'a"\\\n\u2028'
+  const proto = JSON.parse('{"type":"object","required":["__proto__"],"properties":{"__proto__":{"const":"a"},"id":{"type":"integer"}}}')
+
+  const unions = [
+    [constant('a'), constant('b')],
+    [single('a'), single('b'), { type: 'null' }],
+    [constant(true), constant(false), constant(0), constant(1.5), constant('')],
+    [constant(null), constant(NaN), constant(Infinity), constant({ a: 1 }), constant('a')],
+    [constant(special), { type: 'object', additionalProperties: true }],
+    [{ ...constant('a'), required: ['id'] }, constant('b')],
+    [{ type: 'object', properties: constant('a').properties }, constant('b')],
+    [{ ...constant('a'), nullable: true }, constant('b')],
+    [{ ...constant('a'), type: ['object', 'string'] }, constant('b')],
+    [{ type: 'object', required: ['kind'] }, constant('b')],
+    [branch('ab', { enum: ['a', 'b'] }), constant('c')],
+    [branch('any', true), constant('b')],
+    [{ ...constant('a'), required: ['id', 'kind'] }, { ...constant('b'), required: ['id', 'kind'] }],
+    ...[
+      { minProperties: 9 }, { maxProperties: 0 }, { const: 1 }, { enum: [1] }, { not: {} },
+      { allOf: [false] }, { anyOf: [false] }, { oneOf: [false] }, { if: true, then: false }
+    ].map((keyword) => [{ ...constant('a'), ...keyword }, { type: 'object', properties: { id: {} } }]),
+    [{ type: 'object', required: ['constructor'], properties: { id: {} } }, constant('b')],
+    [{ ...constant('a'), required: ['', 'kind', ...Array.from({ length: 198 }, (_, i) => `p${i}`)] }, { type: 'object', properties: { id: {} } }],
+    [proto, constant('a')],
+    [{ ...constant('a'), required: ['kind', 'unknown'] }, constant('b')],
+    [{ type: 'object', required: [''], properties: { '': { const: 'a', default: 'a' } } }, constant('b')],
+    [{ type: 'object', required: [special], properties: { [special]: { const: 'a' } } }, constant('b')]
+  ]
+  const kinds = ['a', 'b', 'c', '', special, true, false, 0, -0, 1.5, '1.5', NaN, Infinity, null, undefined, { a: 1 }, ['a'], new String('a')] // eslint-disable-line no-new-wrappers
+  const values = [
+    {}, { id: 1 }, { '': 'a' }, { '': 'b' }, { [special]: 'a' }, { [special]: 'b' }, { kind: 'a', id: 1, unknown: 1 }, { kind: 'a' }, { kind: 'a', id: 'wrong' }, Object.create({ kind: 'b', id: 1 }),
+    { get kind () { return 'b' }, id: 1 }, { get kind () { throw new Error('kind was read') } }, { id: 1, get kind () { throw new Error('kind was read') } }, { kind: 'a', id: 1, toJSON: () => ({ kind: 'b', id: 2 }) },
+    Object.assign(['a'], { kind: 'a', id: 1 }), Object.assign(() => {}, { kind: 'a', id: 1 }),
+    new Date(0), 'a', 1, true, null, undefined
+  ]
+  for (const kind of kinds) {
+    values.push({ kind, id: 1, only_a: 'a', only_b: 'b', only_true: 'true', only_0: '0' })
+  }
+
+  const run = (stringify, value) => {
+    try {
+      return stringify(value)
+    } catch (err) {
+      // the ids of the generated schemas differ from one build to the next
+      return `${err.name}: ${err.message.replace(/__fjs_\w+_\d+/g, '__fjs_id')}`
+    }
+  }
+
+  for (const keyword of ['anyOf', 'oneOf']) {
+    for (const [index, union] of unions.entries()) {
+      const schema = { type: 'array', items: { [keyword]: union } }
+      const tested = build(schema)
+      // Custom Ajv options turn the tests off: every branch calls its validator.
+      const validators = build(schema, { ajv: {} })
+
+      for (let i = 0; i < values.length; i++) {
+        t.assert.equal(run(tested, [values[i]]), run(validators, [values[i]]), `${keyword} ${index} with value ${i}`)
+      }
+    }
+  }
+})
+
+test('anyOf/oneOf compares the constant properties of a branch before calling its validator', (t) => {
+  const branch = (kind) => ({ type: 'object', required: ['kind'], properties: { kind } })
+  const { code } = build({ anyOf: [branch({ const: 'a' }), branch({ enum: ['b'] })] }, { mode: 'debug' })
+
+  t.assert.match(code, /input\["kind"\] === "a" && validate_0\(input\)/)
+  t.assert.match(code, /input\["kind"\] === "b" && validate_1\(input\)/)
+})
