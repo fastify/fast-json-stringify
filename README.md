@@ -138,6 +138,7 @@ fast-json-stringify [generated code] paginated products response x 6,466 ops/sec
  - <a href="#ref">`Reuse - $ref`</a>
  - <a href="#long">`Long integers`</a>
  - <a href="#integer">`Integers`</a>
+ - <a href="#nonfinite">`Non-finite numbers`</a>
  - <a href="#nullable">`Nullable`</a>
  - <a href="#largearrays">`Large Arrays`</a>
 - <a href="#security">`Security Notice`</a>
@@ -681,6 +682,28 @@ You can customize this behavior with the `rounding` option that will accept [`ro
 const stringify = fastJson(schema, { rounding: 'ceil' })
 ```
 
+
+<a name="nonfinite"></a>
+#### Non-finite numbers
+
+JSON has no syntax for `NaN`, `Infinity` or `-Infinity`, and the three are not handled the same way:
+
+| value | `type: 'number'` | `type: 'integer'` |
+|---|---|---|
+| `NaN` | throws | throws |
+| `Infinity` | writes `null` | throws |
+| `-Infinity` | writes `null` | throws |
+
+For `integer`, all three throw. For `number`, only `NaN` throws: `Infinity` is a number that JSON cannot write, so it follows `JSON.stringify`, which writes `null`, while `NaN` is a value that is not a number at all and throws the way the string `'abc'` does.
+
+```js
+const stringify = fastJson({ type: 'object', properties: { n: { type: 'number' } } })
+
+stringify({ n: Infinity }) // '{"n":null}'
+stringify({ n: NaN }) // throws: The value "NaN" cannot be converted to a number.
+```
+
+With a `nullable` number, a `null` in the output therefore means either "no value" or "an infinite number", and a client cannot tell them apart. If that distinction matters, check for non-finite values before serializing.
 
 <a name="nullable"></a>
 #### Nullable
