@@ -79,7 +79,7 @@ test('inline object generation without schema IDs', t => {
 })
 
 test('inline array generation without schema IDs', t => {
-  t.plan(6)
+  t.plan(7)
 
   const build = loadBuildWithLocation(LocationWithoutSchemaId)
   const stringify = build({ type: 'array', items: { type: 'string' } }, { largeArrayMechanism: 'default' })
@@ -98,6 +98,11 @@ test('inline array generation without schema IDs', t => {
     items: [{ type: 'string' }],
     additionalItems: false
   })
+  const stringifyAdditionalItemsSchema = build({
+    type: 'array',
+    items: [{ type: 'string' }],
+    additionalItems: { type: 'number' }
+  })
   const stringifyLargeArray = build({ type: 'array', items: { type: 'number' } }, {
     largeArrayMechanism: 'json-stringify',
     largeArraySize: 1
@@ -107,6 +112,7 @@ test('inline array generation without schema IDs', t => {
   t.assert.equal(stringifyNullable(null), 'null')
   t.assert.equal(stringifyTuple(['one', 2, true]), '["one",2,true]')
   t.assert.throws(() => stringifyFixedTuple(['one', 'two']), /Item at 1/)
+  t.assert.equal(stringifyAdditionalItemsSchema(['one', '42', '7']), '["one",42,7]')
   t.assert.equal(stringifyLargeArray([1, 2]), '[1,2]')
   t.assert.throws(() => stringify('not-an-array'), /does not match schema definition/)
 })

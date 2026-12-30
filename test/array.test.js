@@ -468,7 +468,7 @@ test('array items is a list of schema with items that have no type', (t) => {
 })
 
 test('array items is a list of schema and additionalItems is a schema', (t) => {
-  t.plan(1)
+  t.plan(3)
 
   const schema = {
     type: 'object',
@@ -484,9 +484,28 @@ test('array items is a list of schema and additionalItems is a schema', (t) => {
   }
 
   const stringify = build(schema)
-  const result = stringify({ foo: ['foo', 42] })
+  const result = stringify({ foo: ['foo', '42'] })
 
   t.assert.equal(result, '{"foo":["foo",42]}')
+
+  const objectStringify = build({
+    type: 'array',
+    items: [{ type: 'string' }],
+    additionalItems: {
+      type: 'object',
+      properties: { x: { type: 'number' } },
+      additionalProperties: false
+    }
+  })
+  t.assert.equal(objectStringify(['foo', { x: '42', secret: true }]), '["foo",{"x":42}]')
+
+  const withId = build({
+    $id: 'additional-items-schema',
+    type: 'array',
+    items: [{ type: 'string' }],
+    additionalItems: { type: 'number' }
+  })
+  t.assert.equal(withId(['foo', '42']), '["foo",42]')
 })
 
 // https://github.com/fastify/fast-json-stringify/issues/279
