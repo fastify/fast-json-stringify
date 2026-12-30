@@ -167,3 +167,23 @@ test('getSchemaValidator throws on a ref that is not registered, like validate',
   t.assert.throws(() => validator.getSchemaValidator('missing#'), /no schema with key or ref "missing#"/)
   t.assert.throws(() => validator.validate('missing#', 1), /no schema with key or ref "missing#"/)
 })
+
+test('a type-only branch needs no lazy validator lookup, constrained branches still validate', t => {
+  const Validator = require('../lib/validator')
+  const lookup = t.mock.method(Validator.prototype, 'getSchemaValidator')
+  const stringify = fjs({ anyOf: [{ type: 'null' }, { type: 'string', minLength: 2 }] })
+  t.assert.equal(stringify(null), 'null')
+  t.assert.equal(lookup.mock.callCount(), 0)
+  t.assert.equal(stringify('ok'), '"ok"')
+  t.assert.equal(lookup.mock.callCount(), 1)
+  t.assert.throws(() => stringify('x'), TypeError)
+})
+
+test('a null type with nullable: false is still rejected by Ajv, not accepted by its type test', t => {
+  t.plan(3)
+
+  const contradiction = /type: null contradicts nullable: false/
+  t.assert.throws(() => fjs({ anyOf: [{ type: 'null', nullable: false }] })(null), contradiction)
+  t.assert.throws(() => fjs({ oneOf: [{ type: ['number', 'null'], nullable: false }, { type: 'string' }] })(null), contradiction)
+  t.assert.equal(fjs({ anyOf: [{ type: 'string', nullable: false }] })('ok'), '"ok"')
+})
