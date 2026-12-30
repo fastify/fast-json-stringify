@@ -703,7 +703,7 @@ stringify({ n: Infinity }) // '{"n":null}'
 stringify({ n: NaN }) // throws: The value "NaN" cannot be converted to a number.
 ```
 
-A `null` on the wire therefore means either "no value" or "a number that overflowed", and a client cannot tell them apart. If that distinction matters, check for non-finite values before serializing.
+With a `nullable` number, a `null` in the output therefore means either "no value" or "an infinite number", and a client cannot tell them apart. If that distinction matters, check for non-finite values before serializing.
 
 <a name="nullable"></a>
 #### Nullable
