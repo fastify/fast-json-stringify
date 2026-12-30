@@ -1042,7 +1042,8 @@ const LINE_TERMINATOR_ESCAPES = { '\n': '\\n', '\r': '\\r', '\u2028': '\\u2028',
 
 function buildPatternTest (pattern, keyVar) {
   const source = pattern
-    .replace(/(?<!\\)\\*\//g, '\\/')
+    .replace(/(\\*)\//g, (match, slashes) =>
+      slashes.length % 2 === 1 ? match : slashes + '\\/')
     .replace(/(?<!\\)(\\*)([\n\r\u2028\u2029])/g, (_, slashes, terminator) =>
       (slashes.length % 2 === 1 ? slashes.slice(1) : slashes) + LINE_TERMINATOR_ESCAPES[terminator])
   const literal = LITERAL_PATTERN.exec(source)
