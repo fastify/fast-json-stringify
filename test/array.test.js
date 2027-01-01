@@ -440,6 +440,38 @@ test('array items is a list of schema with nullable items', (t) => {
   t.assert.equal(ajv.validate({ type: 'array', items }, JSON.parse(inlined(input))), true)
 })
 
+test('array items is a list of schema with objects that are not plain objects', (t) => {
+  t.plan(14)
+
+  class User {
+    constructor (id) { this.id = id }
+  }
+  class Document {
+    constructor (fields) { this.fields = fields }
+    toJSON () { return this.fields }
+  }
+  const withoutPrototype = Object.create(null)
+  withoutPrototype.id = 3
+
+  const properties = { id: { type: 'integer' }, constructor: { type: 'string' } }
+  const input = [new User(1), new Document({ id: 2 }), withoutPrototype, { id: 4, constructor: 'McLaren' }]
+  const expected = '[{"id":1},{"id":2},{"id":3},{"id":4,"constructor":"McLaren"}]'
+
+  const list = build({ type: 'array', items: { type: 'object', properties } })
+  t.assert.equal(list(input), expected)
+
+  for (const type of ['object', ['object', 'null']]) {
+    const tuple = build({ type: 'array', items: input.map(() => ({ type, properties })) })
+    t.assert.equal(tuple(input), expected)
+  }
+
+  const tuple = build({ type: 'array', items: [{ type: 'object', properties }] })
+  t.assert.equal(tuple([{ id: 1 }]), '[{"id":1}]')
+  for (const value of [null, undefined, 'a', 1, true, () => {}, [], [{ id: 1 }], new Date(0), /a/]) {
+    t.assert.throws(() => tuple([value]), new Error('Item at 0 does not match schema definition.'))
+  }
+})
+
 test('array items is a list of schema with items that have no type', (t) => {
   t.plan(6)
 
