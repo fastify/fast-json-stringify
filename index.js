@@ -1990,7 +1990,15 @@ function buildArrayTypeCondition (type, accessor) {
       condition = `typeof ${accessor} === 'boolean'`
       break
     case 'object':
-      condition = `${accessor} && typeof ${accessor} === 'object' && ${accessor}.constructor === Object`
+      // Not a check of `constructor`: class instances do not have Object there, and
+      // it can also be a property of the data. Dates and RegExps are strings in JSON.
+      condition = `(
+        typeof ${accessor} === 'object' &&
+        ${accessor} !== null &&
+        !Array.isArray(${accessor}) &&
+        !(${accessor} instanceof Date) &&
+        !(${accessor} instanceof RegExp)
+      )`
       break
     case 'array':
       condition = `Array.isArray(${accessor})`
