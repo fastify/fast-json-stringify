@@ -632,9 +632,41 @@ function buildEnumOnlyTest (context, schema, input) {
   return `(${test})`
 }
 
-// Tests the type of an anyOf/oneOf branch, and the format of a string where
-// that is cheap, before calling its validator: a failed validation allocates an
-// error. A branch with only `type` needs no validator call.
+// The keywords Ajv checks before `required` in an object
+const KEYWORDS_BEFORE_REQUIRED = ['minProperties', 'maxProperties', 'const', 'enum', 'not', 'allOf', 'anyOf', 'oneOf', 'if']
+
+// The properties an anyOf/oneOf branch that only accepts objects requires to be
+// one given value, such as the tag of a discriminated union. They are compared
+// as Ajv does: when one differs, the validator would reject the input too. The
+// required properties before them are tested as well, in the order Ajv reads
+// them, so that no getter runs that the validator would not have reached.
+function buildConstPropertiesTest (schema, branchTypes, input) {
+  if (branchTypes === null || branchTypes.size !== 1 || !branchTypes.has('object') || !schema.properties) return ''
+  if (KEYWORDS_BEFORE_REQUIRED.some(keyword => schema[keyword] !== undefined)) return ''
+
+  let test = ''
+  let present = ''
+  for (const key of schema.required || []) {
+    // Ajv only rejects a missing property with an empty name in a long list
+    if (key === '') return test
+
+    const data = `${input}[${JSON.stringify(key)}]`
+    // Ajv ignores the schema of a property named `__proto__`
+    const property = key !== '__proto__' && Object.hasOwn(schema.properties, key) ? schema.properties[key] : {}
+    const value = property.enum?.length === 1 ? property.enum[0] : property.const
+    if (typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) {
+      test += `${present} && ${data} === ${JSON.stringify(value)}`
+      present = ''
+    } else {
+      present += ` && ${data} !== undefined`
+    }
+  }
+  return test
+}
+
+// Tests the type of an anyOf/oneOf branch, its constant properties, and the
+// format of a string where that is cheap, before calling its validator: a failed
+// validation allocates an error. A branch with only `type` needs no validator call.
 function buildTypedBranchValidation (context, location, input, branchTypes, sameTypes, inlineRequired) {
   const schema = location.schema
   const inlineTest = (inlineRequired ? buildRequiredOnlyTest(schema, input) : null) ?? buildEnumOnlyTest(context, schema, input)
@@ -646,7 +678,8 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
 
   const typeOnly = branchTypes !== null && isTypeOnlyBranch(schema)
   const formatPrecheck = branchTypes !== null && branchTypes.has('string') && schema.format === 'date-time'
-  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck)) {
+  const constTest = buildConstPropertiesTest(schema, branchTypes, input)
+  if (branchTypes === null || (sameTypes && !typeOnly && !formatPrecheck && constTest === '')) {
     return buildBranchValidation(context, location, input)
   }
 
@@ -665,7 +698,7 @@ function buildTypedBranchValidation (context, location, input, branchTypes, same
     if (type === 'string' && formatPrecheck) typeTest += ` && ${input}.length >= 20`
   }
 
-  return `${buildValidator(name, schemaRef)} && (${typeTest})${typeOnly ? '' : ` && ${name}(${input})`}`
+  return `${buildValidator(name, schemaRef)} && (${typeTest})${constTest}${typeOnly ? '' : ` && ${name}(${input})`}`
 }
 
 function resolveValidatorSchemaRef (context, location) {
