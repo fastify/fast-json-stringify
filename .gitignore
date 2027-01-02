@@ -153,5 +153,7 @@ yarn.lock
 AGENTS.md
 CLAUDE.md
 
+# what the fuzzer writes to require back
+fuzz/standalone/
 # the other revision benchmark/bench-cmp-branch.js measures against
 .bench-worktree
