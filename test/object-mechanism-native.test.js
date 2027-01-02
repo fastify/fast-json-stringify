@@ -1210,3 +1210,27 @@ test('native mechanism: a toJSON inherited by a primitive is called as in the de
   // without a hook a primitive is read as it is, by both mechanisms
   t.assert.deepStrictEqual(run(build(object, { objectMechanism: 'native' }), 'text'), run(build(object), 'text'))
 })
+
+test('native mechanism shares its helpers between the serializers, and a standalone module carries them', (t) => {
+  const schema = { type: 'object', properties: { name: { type: 'string' }, count: { type: 'number' }, at: { type: 'string', format: 'date-time' } } }
+  const first = build(schema, { objectMechanism: 'native', mode: 'debug' })
+  const second = build({ type: 'object', properties: { label: { type: 'string' } } }, { objectMechanism: 'native', mode: 'debug' })
+  const standalone = build(schema, { objectMechanism: 'native', mode: 'standalone' })
+  t.plan(9)
+  // the generated code only names the helpers: their source is not in it
+  t.assert.match(first.code, /= serializer\.projection/)
+  t.assert.doesNotMatch(first.code, /class SerializedValue/)
+  // and it leaves out what only the string codegen uses
+  t.assert.doesNotMatch(first.code, /JSON_STR_BEGIN_OBJECT/)
+  t.assert.doesNotMatch(first.code, /asPlainStringArray/)
+  // every serializer gets the same functions
+  t.assert.strictEqual(first.serializer.projection, second.serializer.projection)
+  t.assert.deepStrictEqual(
+    run(fjs.restore(first), { name: /ABC/, count: '1.5', at: new Date(0) }),
+    run(build(schema, { objectMechanism: 'default' }), { name: /ABC/, count: '1.5', at: new Date(0) })
+  )
+  // a standalone module keeps the helpers, so it does not depend on them being in the serializer
+  t.assert.match(standalone, /class SerializedValue/)
+  t.assert.doesNotMatch(standalone, /serializer\.projection/)
+  t.assert.doesNotMatch(standalone, /JSON_STR_BEGIN_OBJECT/)
+})
