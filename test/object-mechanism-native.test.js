@@ -206,17 +206,23 @@ test('native mechanism preserves nullable anyOf order with Ajv coercion', t => {
   }
 })
 
-test('native mechanism reads nullable anyOf array items only once', t => {
-  const schema = { type: 'array', items: { anyOf: [{ type: 'null' }, { type: 'string' }] } }
-  const native = build(schema, { objectMechanism: 'native' })
-  const input = []
-  let reads = 0
-  const get = () => (++reads === 1 ? 'value' : false)
-  Object.defineProperty(input, '0', { get })
-  t.plan(2)
-  t.assert.equal(native(input), '["value"]')
-  t.assert.equal(reads, 1)
-})
+for (const [name, items] of [
+  ['anyOf', { anyOf: [{ type: 'null' }, { type: 'string' }] }],
+  ['nullable', { type: 'string', nullable: true }],
+  ['multi-type', { type: ['string', 'null'] }]
+]) {
+  test(`native mechanism reads ${name} array items only once`, t => {
+    const schema = { type: 'array', items }
+    const native = build(schema, { objectMechanism: 'native' })
+    const input = []
+    let reads = 0
+    const get = () => (++reads === 1 ? 'value' : false)
+    Object.defineProperty(input, '0', { get })
+    t.plan(2)
+    t.assert.equal(native(input), '["value"]')
+    t.assert.equal(reads, 1)
+  })
+}
 
 test('native mechanism preserves string branch conversion on unusual toString results', t => {
   const schema = {
